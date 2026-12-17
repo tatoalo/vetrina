@@ -90,7 +90,7 @@ impl Http {
         request: RequestBuilder,
         retry: Retry,
     ) -> reqwest::Result<Fetched> {
-        let request = request.build()?;
+        let request = request.build().map_err(reqwest::Error::without_url)?;
         let mut attempt = 0;
         loop {
             let replay = request.try_clone();
@@ -128,10 +128,17 @@ impl Http {
     }
 
     async fn attempt(&self, request: reqwest::Request) -> reqwest::Result<Fetched> {
-        let response = self.client.execute(request).await?;
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let status = response.status();
         let headers = response.headers().clone();
-        let body = response.bytes().await?;
+        let body = response
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         Ok(Fetched {
             status,
             headers,
@@ -182,4 +189,61 @@ fn retry_after(headers: &HeaderMap) -> Duration {
         .map_or(Duration::ZERO, |secs| {
             Duration::from_secs(secs).min(MAX_RETRY_AFTER)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::report::describe;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_requests_never_reveal_the_query_string() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("free port")
+            .port();
+        let http = Http::new(&HttpConfig::default())
+            .expect("http client")
+            .with_policy(RetryPolicy {
+                retries: 1,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(1),
+            });
+        let request = http
+            .client()
+            .get(format!("http://127.0.0.1:{port}/lists?apikey=SECRET"));
+        let error = http
+            .fetch(request)
+            .await
+            .expect_err("nothing listens on the port");
+        let logs =
+            String::from_utf8(captured.0.lock().expect("log buffer").clone()).expect("utf-8");
+        assert!(logs.contains("retrying request"), "{logs}");
+        let text = format!("{error} {error:?} {}", describe(&error));
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!logs.contains("SECRET"), "{logs}");
+    }
 }

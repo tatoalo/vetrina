@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use jiff::Timestamp;
 use serde::{Deserialize, Deserializer};
 
 use crate::model::{ImageType, ItemId, ItemKind, LibraryItem, ProviderIds};
@@ -142,6 +143,8 @@ pub struct ItemSummary {
     pub kind: ItemKind,
     #[serde(default)]
     pub production_year: Option<i32>,
+    #[serde(default)]
+    pub date_created: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -178,6 +181,8 @@ pub struct Item {
     pub index_number: Option<i32>,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub date_created: Option<Timestamp>,
 }
 
 impl Item {

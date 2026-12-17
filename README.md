@@ -87,7 +87,7 @@ The image is built `FROM scratch`, runs as uid 1000 and needs only `/state` to b
 
 ## State
 
-Everything vetrina remembers lives in `state_dir` as JSON written atomically: module state, `verdicts.json` (the curator's season classifications that the seasons module reads), `.owned-collections.json` (the collections vetrina created and is therefore allowed to delete), the lock files and the heartbeat. Deleting the directory makes vetrina forget which collections it owns; it will then refuse to delete them.
+Everything vetrina remembers lives in `state_dir` as JSON written atomically: module state, `verdicts.json` (the curator's season classifications that the seasons module reads), `.owned-collections.json` (the collections vetrina created and is therefore allowed to delete), the lock files and the heartbeat. A collection counts as vetrina's only while both its id and the creation time Jellyfin reported for it still match; Jellyfin reuses the id when a collection is recreated under the same name, so a collection someone deletes and recreates by hand is never touched. Deleting the directory makes vetrina forget which collections it owns; it will then refuse to change or delete them.
 
 ## Development
 
