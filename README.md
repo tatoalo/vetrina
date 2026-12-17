@@ -1,3 +1,94 @@
 # vetrina
 
-Keeps a Jellyfin library looking alive: rotating posters, seasonal collections, curated shelves.
+Keeps a Jellyfin 12 library looking alive: rotating posters, seasonal collections and curated weekly shelves. It runs as a small scheduler in its own container and talks to Jellyfin only through its REST API.
+
+The only destructive thing vetrina can ever do is delete a collection that it created itself. It never deletes media, never touches libraries that are not allow-listed, and in dry-run mode it sends no changes at all.
+
+## Commands
+
+```
+vetrina [--config <path>] <command>
+
+run [--dry-run]              run the scheduler until SIGTERM or SIGINT
+once <job|all> [--dry-run]   run one job, or every enabled job, now and print the report
+jobs                         list the jobs, their schedules and next run times
+check                        validate the config and the connection to Jellyfin
+health                       exit 0 when the daemon heartbeat is fresh
+--version                    print the version
+```
+
+`once <job>` runs a job even when its module is disabled, which is the way to try a module before enabling it. `once all` runs only enabled jobs. `--dry-run` forces dry-run for that invocation; `dry_run = true` in the config forces it everywhere.
+
+Jobs: `posters`, `seasons`, `curator.classify`, `curator.shelves`. Jobs never overlap: the daemon runs them one at a time, and `once` refuses to start while another job holds the state directory.
+
+## Configuration
+
+The config file is TOML, read from `--config`, else `$VETRINA_CONFIG`, else `/config/vetrina.toml`. Unknown keys are errors, and every error names the key and line. See `vetrina.example.toml`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `timezone` | `UTC` | IANA zone used for schedules and seasonal dates; the zone database is built in |
+| `state_dir` | `/state` | where state, locks and the heartbeat live; the only path vetrina writes to |
+| `dry_run` | `false` | log every change instead of making it |
+| `jellyfin.url` | required | server address, for example `http://jellyfin:8096` |
+| `jellyfin.libraries` | required | library names vetrina may read and change, for example `["Movies", "Shows"]` |
+| `jellyfin.concurrency` | `4` | requests in flight to Jellyfin at once (1 to 16) |
+| `jellyfin.page_size` | `200` | items per page when walking a library (1 to 1000) |
+| `http.timeout_secs` | `30` | total timeout of one HTTP request |
+| `http.connect_timeout_secs` | `10` | connect timeout |
+| `http.retries` | `3` | retries on 429, 5xx and network errors, with jittered exponential backoff |
+| `posters.enabled` | `false` | enable poster rotation |
+| `posters.schedule` | `30 4 * * *` | cron expression, five fields, in `timezone` |
+| `seasons.enabled` | `false` | enable seasonal collections |
+| `seasons.schedule` | `0 5 * * *` | cron expression |
+| `curator.enabled` | `false` | enable the LLM curator |
+| `curator.classify_schedule` | `0 3 * * *` | when titles are classified into seasons |
+| `curator.shelves_schedule` | `30 5 * * 1` | when weekly shelves are rebuilt |
+
+Secrets come only from the environment and are never printed:
+
+| Variable | Used by |
+| --- | --- |
+| `VETRINA_JELLYFIN_API_KEY` | everything that talks to Jellyfin (required for `run`, `once`, `check`) |
+| `VETRINA_MDBLIST_API_KEY` | seasons |
+| `VETRINA_LLM_API_KEY` | curator, optional for local OpenAI compatible servers |
+
+Logging goes to stderr. `VETRINA_LOG` sets the level, either one level (`debug`) or per target (`info,vetrina::jellyfin=debug`); the default is `info`.
+
+## Docker Compose
+
+```yaml
+services:
+  vetrina:
+    image: ghcr.io/tatoalo/vetrina:latest
+    container_name: vetrina
+    restart: unless-stopped
+    read_only: true
+    environment:
+      VETRINA_JELLYFIN_API_KEY: ${VETRINA_JELLYFIN_API_KEY}
+      VETRINA_MDBLIST_API_KEY: ${VETRINA_MDBLIST_API_KEY}
+      VETRINA_LLM_API_KEY: ${VETRINA_LLM_API_KEY}
+    volumes:
+      - ./vetrina/vetrina.toml:/config/vetrina.toml:ro
+      - ./vetrina/state:/state
+```
+
+The image is built `FROM scratch`, runs as uid 1000 and needs only `/state` to be writable, so the state directory on the host must belong to uid 1000. It has a built-in health check (`vetrina health`). Run one job by hand with `docker exec vetrina /vetrina once posters --dry-run`.
+
+## State
+
+Everything vetrina remembers lives in `state_dir` as JSON written atomically: module state, `verdicts.json` (the curator's season classifications that the seasons module reads), `.owned-collections.json` (the collections vetrina created and is therefore allowed to delete), the lock files and the heartbeat. Deleting the directory makes vetrina forget which collections it owns; it will then refuse to delete them.
+
+## Development
+
+The project is a single Rust package. Shared code lives in `src/` and each feature module owns one directory, `src/posters`, `src/seasons` and `src/curator`. A module exposes a `Config` (its TOML table) and `jobs(&Config) -> Vec<JobSpec>`; a job is an async function `fn(&Context) -> anyhow::Result<Report>`. Modules reach Jellyfin through `ctx.jellyfin()`, walk the allow-listed libraries with `ctx.jellyfin().scan(...)`, keep state with `ctx.state()` and call other services through `ctx.http()`.
+
+```
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+The end-to-end tests in `tests/e2e.rs` run against a real, disposable Jellyfin 12 server and are skipped unless `VETRINA_E2E_JELLYFIN_URL` and `VETRINA_E2E_JELLYFIN_API_KEY` are set; `VETRINA_E2E_LIBRARIES` (default `Movies,Shows`) names the libraries to allow-list. They create and delete a collection and swap one poster and restore it, so never point them at a server you care about.
+
+Merges to `main` that touch the code are released automatically as `vYYYY.MM.DD` (with `.1`, `.2` for later releases on the same day) and pushed to `ghcr.io/tatoalo/vetrina` with the same version and `latest`.

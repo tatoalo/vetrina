@@ -1,0 +1,27 @@
+timezone = "Europe/Rome"
+state_dir = "/state"
+dry_run = false
+
+[jellyfin]
+url = "http://jellyfin:8096"
+libraries = ["Movies", "Shows"]
+concurrency = 4
+page_size = 200
+
+[http]
+timeout_secs = 30
+connect_timeout_secs = 10
+retries = 3
+
+[posters]
+enabled = false
+schedule = "30 4 * * *"
+
+[seasons]
+enabled = false
+schedule = "0 5 * * *"
+
+[curator]
+enabled = false
+classify_schedule = "0 3 * * *"
+shelves_schedule = "30 5 * * 1"
