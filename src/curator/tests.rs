@@ -124,4 +124,9 @@ fn config_errors_name_the_key() {
         .expect_err("invalid curator config")
         .to_string();
     assert!(error.contains("curator.shelf_max_titles"), "{error}");
+    let toml = "[jellyfin]\nurl = \"http://jellyfin:8096\"\nlibraries = [\"Movies\"]\n\n[curator.headers]\nAuthorization = \"Bearer x\"\n";
+    let error = Config::from_toml(toml, Path::new("vetrina.toml"))
+        .expect_err("reserved header")
+        .to_string();
+    assert!(error.contains("curator.headers.Authorization"), "{error}");
 }

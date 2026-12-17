@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use reqwest::StatusCode;
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
@@ -79,6 +79,7 @@ pub(super) struct Llm<'a> {
     http: &'a Http,
     url: String,
     auth: Option<HeaderValue>,
+    headers: &'a HeaderMap,
     model: &'a str,
     timeout: Duration,
     max_tokens: Option<u32>,
@@ -117,6 +118,7 @@ impl<'a> Llm<'a> {
             http: ctx.http(),
             url: base.join("/chat/completions"),
             auth,
+            headers: config.headers.map(),
             model,
             timeout: Duration::from_secs(config.timeout_secs),
             max_tokens: config.max_tokens,
@@ -213,6 +215,7 @@ impl<'a> Llm<'a> {
                 .http
                 .client()
                 .post(&self.url)
+                .headers(self.headers.clone())
                 .timeout(self.timeout)
                 .json(&body);
             if let Some(auth) = &self.auth {

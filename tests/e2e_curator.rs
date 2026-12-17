@@ -19,6 +19,7 @@ use vetrina::verdicts::Verdicts;
 
 const PREFIX: &str = "vetrina-test-curator-";
 const LLM_KEY: &str = "test-llm-key";
+const SESSION: &str = "vetrina-test-session";
 const BODY_KEYS: [&str; 5] = [
     "model",
     "messages",
@@ -86,6 +87,7 @@ impl Drop for Scratch {
 #[derive(Debug, Clone)]
 struct Seen {
     authorization: Option<String>,
+    session: Option<String>,
     body: Value,
 }
 
@@ -152,6 +154,7 @@ async fn serve(mut stream: TcpStream, answer: &Answer, log: &Mutex<Vec<Seen>>) -
     let (status, reply) = answer(&body);
     log.lock().ok()?.push(Seen {
         authorization: header("authorization"),
+        session: header("x-opencode-session"),
         body,
     });
     let head = format!(
@@ -195,7 +198,7 @@ fn app(server: &Server, scratch: &Scratch, curator: &str) -> App {
     let toml = format!(
         "state_dir = {state:?}\n\n[jellyfin]\nurl = {url:?}\nlibraries = [\"Movies\", \"Shows\"]\n\n\
 [[seasons.season]]\nkey = \"christmas\"\nname = \"{PREFIX}christmas\"\nhint = \"Christmas and winter holiday films\"\n\n\
-[curator]\nmodel = \"mock-model\"\n{curator}\n",
+[curator]\nmodel = \"mock-model\"\n{curator}\n\n[curator.headers]\nx-opencode-session = {SESSION:?}\n",
         state = scratch.0.display().to_string(),
         url = server.url,
     );
@@ -312,6 +315,7 @@ async fn classify_degrades_caches_and_writes_verdicts() {
             request.authorization.as_deref(),
             Some("Bearer test-llm-key")
         );
+        assert_eq!(request.session.as_deref(), Some(SESSION));
         let body = request.body.as_object().expect("json body");
         assert!(body.keys().all(|key| BODY_KEYS.contains(&key.as_str())));
         let text = request.body.to_string().to_lowercase();
@@ -563,6 +567,13 @@ async fn exercise_shelves(
     check!(
         asked == 2,
         "expected one request and one repair, saw {asked}"
+    );
+    check!(
+        model
+            .seen()
+            .iter()
+            .all(|request| request.session.as_deref() == Some(SESSION)),
+        "a model request went out without the configured header"
     );
     let after: BTreeSet<_> = shelves(app, prefix).await.iter().map(|c| c.id).collect();
     let kept: BTreeSet<_> = previous.iter().map(|c| c.id).collect();
