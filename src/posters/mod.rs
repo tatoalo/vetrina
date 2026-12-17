@@ -99,7 +99,7 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
     };
 
     forget_missing(ctx, &store, &mut rotation, &titles, &mut report).await?;
-    let (due, noticed) = plan(
+    let (due, kept, noticed) = plan(
         &titles,
         &mut rotation,
         &calendar,
@@ -109,6 +109,9 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
     );
     if noticed {
         store.save_rotation(&rotation)?;
+    }
+    for id in kept {
+        store.remove_original(id)?;
     }
 
     let budget = usize::try_from(config.max_per_run).unwrap_or(usize::MAX);
@@ -225,8 +228,9 @@ fn plan(
     now: Timestamp,
     cooldown_days: u32,
     report: &mut Report,
-) -> (Vec<usize>, bool) {
+) -> (Vec<usize>, Vec<ItemId>, bool) {
     let mut due: Vec<(Option<Timestamp>, u64, usize)> = Vec::new();
+    let mut kept = Vec::new();
     let mut noticed = false;
     for (index, title) in titles.iter().enumerate() {
         let Some(tag) = title.tag.as_deref().filter(|_| !title.held) else {
@@ -237,14 +241,18 @@ fn plan(
             due.push((None, spread(title.id), index));
             continue;
         };
+        if entry.kept.is_some() {
+            report.skip();
+            continue;
+        }
         if entry.tag.as_deref().is_some_and(|known| known != tag) {
             entry.tag = Some(tag.to_owned());
-            entry.changed = Some(now);
-            noticed = true;
+            entry.kept = Some(now);
+            kept.push(title.id);
             report.change(
                 Change::new("keep", title.label.clone())
                     .item(title.id)
-                    .detail("changed outside vetrina, cooldown restarted"),
+                    .detail("changed outside vetrina, no longer rotated"),
             );
             continue;
         }
@@ -258,7 +266,12 @@ fn plan(
         }
     }
     due.sort_unstable();
-    (due.into_iter().map(|(.., index)| index).collect(), noticed)
+    noticed |= !kept.is_empty();
+    (
+        due.into_iter().map(|(.., index)| index).collect(),
+        kept,
+        noticed,
+    )
 }
 
 fn spread(id: ItemId) -> u64 {
@@ -422,41 +435,73 @@ async fn restore(ctx: &Context) -> anyhow::Result<Report> {
     let store = Store::new(ctx.state(), !ctx.dry_run());
     let mut rotation = store.rotation()?;
     let ids = store.original_ids()?;
-    let labels = labels(ctx, &ids).await;
+    let current: HashMap<ItemId, LibraryItem> = ctx
+        .jellyfin()
+        .library_items(&ids)
+        .await
+        .context("cannot look up the titles with a saved original")?
+        .into_iter()
+        .map(|item| (item.id, item))
+        .collect();
     for &id in &ids {
         if ctx.cancelled() {
             break;
         }
-        let label = labels.get(&id).cloned().unwrap_or_else(|| id.to_string());
-        let image = match store.load_original(id) {
-            Ok(Some(image)) => image,
-            Ok(None) => continue,
-            Err(error) => {
-                report.error(format_args!("{label}: {error}"));
+        let Some(item) = current.get(&id) else {
+            report.error(format_args!(
+                "{id}: not found in the allowed libraries; its saved original is kept"
+            ));
+            continue;
+        };
+        let label = item.label();
+        let tag = item.image_tag(ImageType::Primary);
+        let by_hand = rotation.items.get(&id).is_some_and(|entry| {
+            entry.kept.is_some() || entry.tag.as_deref().is_some_and(|known| Some(known) != tag)
+        });
+        if by_hand {
+            report.change(
+                Change::new("keep", label)
+                    .item(id)
+                    .detail("changed outside vetrina, left as it is"),
+            );
+        } else {
+            let image = match store.load_original(id) {
+                Ok(Some(image)) => image,
+                Ok(None) => continue,
+                Err(error) => {
+                    report.error(format_args!("{label}: {error}"));
+                    continue;
+                }
+            };
+            if let Err(error) = ctx
+                .jellyfin()
+                .upload_image(id, ImageType::Primary, &image)
+                .await
+            {
+                report.error(format_args!("{label}: {}", describe(&error)));
                 continue;
             }
-        };
-        if let Err(error) = ctx
-            .jellyfin()
-            .upload_image(id, ImageType::Primary, &image)
-            .await
-        {
-            report.error(format_args!("{label}: {}", describe(&error)));
-            continue;
+            report.change(Change::new("restore", label).item(id).detail(format!(
+                "{}, {} KiB",
+                image.content_type,
+                image.bytes.len().div_ceil(1024)
+            )));
         }
-        report.change(Change::new("restore", label).item(id).detail(format!(
-            "{}, {} KiB",
-            image.content_type,
-            image.bytes.len().div_ceil(1024)
-        )));
         rotation.items.remove(&id);
         if let Err(error) = store
             .save_rotation(&rotation)
             .and_then(|()| store.remove_original(id))
         {
             report.error(format_args!("cannot update the rotation state: {error}"));
-            break;
+            return Ok(report);
         }
+    }
+    let tracked = rotation.items.len();
+    rotation.items.retain(|id, entry| {
+        ids.binary_search(id).is_ok() || (entry.changed.is_some() && entry.kept.is_none())
+    });
+    if rotation.items.len() != tracked {
+        store.save_rotation(&rotation)?;
     }
     for id in rotation.items.keys() {
         if ids.binary_search(id).is_err() {
@@ -466,17 +511,4 @@ async fn restore(ctx: &Context) -> anyhow::Result<Report> {
         }
     }
     Ok(report)
-}
-
-async fn labels(ctx: &Context, ids: &[ItemId]) -> HashMap<ItemId, String> {
-    match ctx.jellyfin().library_items(ids).await {
-        Ok(items) => items
-            .into_iter()
-            .map(|item| (item.id, item.label()))
-            .collect(),
-        Err(error) => {
-            warn!(error = %describe(&error), "cannot look up title names");
-            HashMap::new()
-        }
-    }
 }

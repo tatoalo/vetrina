@@ -1,22 +1,25 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 
 use super::pool::{Pool, Rules};
 use super::store::{Entry, Rotation, Store};
-use super::{Calendar, Title, plan, rotate};
+use super::{Calendar, Title, plan, restore, rotate};
 use crate::config::{Config, HttpConfig};
 use crate::http::Http;
-use crate::jellyfin::{Mode, RemoteImage};
+use crate::jellyfin::{Image, Mode, RemoteImage};
 use crate::job::{Cancel, Context};
 use crate::model::ItemId;
 use crate::report::Report;
 use crate::schedule::Timezone;
 use crate::secret::Secrets;
 use crate::state::StateStore;
-use crate::testkit::{MockServer, Reply, SERIES_A, TempDir, client, fake_jellyfin};
+use crate::testkit::{
+    MOVIE_A, MOVIE_B, MOVIE_C, MockServer, Reply, SERIES_A, TempDir, client, fake_jellyfin,
+};
 
 fn candidate(
     url: &str,
@@ -147,24 +150,31 @@ fn plan_orders_never_changed_first_then_oldest_and_respects_outside_changes() {
     };
     let mut report = Report::new("posters", false);
 
-    let (due, noticed) = plan(&titles, &mut rotation, &calendar, now, 7, &mut report);
+    let (due, kept, noticed) = plan(&titles, &mut rotation, &calendar, now, 7, &mut report);
 
     let mut never = [0, 1];
     never.sort_by_key(|&index| super::spread(titles[index].id));
     assert_eq!(due[..2], never);
     assert_eq!(due[2..], [7, 2, 10, 8]);
     assert!(noticed);
+    assert_eq!(kept, [titles[4].id]);
     assert_eq!(report.skipped, 2);
     assert_eq!(report.changes.len(), 1);
     assert_eq!(report.changes[0].action, "keep");
     assert_eq!(report.changes[0].item, Some(titles[4].id));
-    let kept = &rotation.items[&titles[4].id];
+    let marked = &rotation.items[&titles[4].id];
     assert_eq!(
-        (kept.changed, kept.tag.as_deref()),
+        (marked.kept, marked.tag.as_deref()),
         (Some(now), Some("t5-new"))
     );
     assert_eq!(rotation.items[&titles[8].id].tag.as_deref(), Some("t9"));
     assert_eq!(rotation.items[&titles[5].id].tag.as_deref(), Some("other"));
+
+    let mut later = Report::new("posters", false);
+    let (due, kept, _) = plan(&titles, &mut rotation, &calendar, now, 7, &mut later);
+    assert!(kept.is_empty() && later.changes.is_empty(), "{later}");
+    assert_eq!(later.skipped, 3);
+    assert!(!due.contains(&4));
 }
 
 fn context(
@@ -191,6 +201,13 @@ fn context(
     }
 }
 
+fn original() -> Image {
+    Image {
+        content_type: "image/jpeg".into(),
+        bytes: Bytes::from_static(b"original"),
+    }
+}
+
 fn changed(url: &str, tag: &str) -> Entry {
     Entry {
         changed: Some("2026-01-01T00:00:00Z".parse().expect("timestamp")),
@@ -198,6 +215,10 @@ fn changed(url: &str, tag: &str) -> Entry {
         url: Some(url.into()),
         ..Entry::default()
     }
+}
+
+fn days_ago(days: i64) -> Timestamp {
+    Timestamp::now() - SignedDuration::from_hours(24 * days)
 }
 
 #[tokio::test]
@@ -226,6 +247,9 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
         .items
         .insert(series, changed("https://example.org/a.jpg", "before"));
     store.save_rotation(&seeded).expect("seed");
+    store
+        .save_original(series, &original())
+        .expect("seed original");
 
     let live = context(
         &server,
@@ -256,7 +280,7 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
     assert_eq!(report.changes[0].action, "keep");
     assert!(store.original_ids().expect("originals").is_empty());
     let saved = store.rotation().expect("rotation");
-    assert_eq!(saved.items[&series].tag.as_deref(), Some("tag"));
+    assert!(saved.items[&series].kept.is_some());
     let failed: Vec<ItemId> = saved
         .items
         .iter()
@@ -289,4 +313,68 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
     assert!(failed.iter().all(|id| !path.contains(&id.to_string())));
     let after = std::fs::read(dir.path().join("posters/state.json")).expect("state file");
     assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn restore_leaves_posters_changed_by_hand() {
+    let server = MockServer::start(fake_jellyfin()).await;
+    let dir = TempDir::new();
+    let state = StateStore::open(dir.path()).expect("state");
+    let store = Store::new(&state, true);
+    let [rotated, by_hand, failed, kept] =
+        [MOVIE_A, MOVIE_B, MOVIE_C, SERIES_A].map(|id| ItemId::parse(id).expect("id"));
+    let mut seeded = Rotation::default();
+    seeded.items.insert(rotated, changed("u", "tag"));
+    seeded.items.insert(by_hand, changed("u", "vetrina"));
+    seeded.items.insert(
+        failed,
+        Entry {
+            failed: Some(days_ago(1)),
+            tag: Some("tag".into()),
+            ..Entry::default()
+        },
+    );
+    seeded.items.insert(
+        kept,
+        Entry {
+            kept: Some(days_ago(1)),
+            ..changed("u", "tag")
+        },
+    );
+    store.save_rotation(&seeded).expect("seed");
+    store
+        .save_original(rotated, &original())
+        .expect("seed original");
+    store
+        .save_original(by_hand, &original())
+        .expect("seed original");
+    let uploads = || -> Vec<String> {
+        server
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "POST")
+            .map(|request| request.path)
+            .collect()
+    };
+
+    let live = context(
+        &server,
+        &dir,
+        client(&server, &dir, Mode::Live).await,
+        false,
+    );
+    let report = restore(&live).await.expect("restore");
+    assert!(report.is_ok(), "{report}");
+    let actions: Vec<(&str, Option<ItemId>)> = report
+        .changes
+        .iter()
+        .map(|change| (change.action, change.item))
+        .collect();
+    assert_eq!(
+        actions,
+        [("restore", Some(rotated)), ("keep", Some(by_hand))]
+    );
+    assert_eq!(uploads(), [format!("/Items/{rotated}/Images/Primary")]);
+    assert!(store.original_ids().expect("originals").is_empty());
+    assert!(store.rotation().expect("rotation").items.is_empty());
 }
