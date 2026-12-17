@@ -83,7 +83,7 @@ Each season has a `key` (lowercase letters, digits and dashes, unique), a `name`
 
 | Key | Meaning |
 | --- | --- |
-| `window` | `MM-DD..MM-DD`, both days included, only a window of two fixed dates may wrap the new year (`12-01..01-06`); either end may instead be relative to Easter Sunday (`easter-14..easter+1`, at most 180 days away), and such a window that would start after it ends in some year stays closed that year; a season without a window is never active |
+| `window` | `MM-DD..MM-DD`, both days included, only a window of two fixed dates may wrap the new year (`12-01..01-06`); either end may instead be relative to Easter Sunday (`easter-14..easter+1`, at most 180 days away), and such a window that would start after it ends in some year stays closed that year; a window that would never open is rejected when the config loads; a season without a window is never active |
 | `lists` | MDBList lists by id (`8113`) or `user/slug` (`"hdlists/christmas-movies"`), matched by IMDb or TMDB id |
 | `tags` | item tags, matched case-insensitively |
 | `include` | titles that always belong, matched case-insensitively against the title or original title, optionally with the year: `"Home Alone (1990)"` |
