@@ -185,6 +185,15 @@ impl Config {
         if self.state_dir.as_os_str().is_empty() {
             return Err(("state_dir", "must not be empty".into()));
         }
+        let mut keys = HashSet::new();
+        for season in &self.seasons.season {
+            if !keys.insert(season.key.as_str()) {
+                return Err((
+                    "seasons.season",
+                    format!("lists the key `{}` twice", season.key.as_str()),
+                ));
+            }
+        }
         Ok(())
     }
 }

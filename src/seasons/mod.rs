@@ -1,6 +1,7 @@
 use serde::Deserialize;
 
 use crate::job::{Context, JobSpec};
+use crate::model::SeasonKey;
 use crate::report::Report;
 use crate::schedule::Schedule;
 
@@ -9,6 +10,15 @@ use crate::schedule::Schedule;
 pub struct Config {
     pub enabled: bool,
     pub schedule: Schedule,
+    pub season: Vec<Season>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Season {
+    pub key: SeasonKey,
+    pub name: String,
+    pub hint: Option<String>,
 }
 
 impl Default for Config {
@@ -16,6 +26,7 @@ impl Default for Config {
         Self {
             enabled: false,
             schedule: Schedule::parse("0 5 * * *").expect("default seasons schedule"),
+            season: Vec::new(),
         }
     }
 }
