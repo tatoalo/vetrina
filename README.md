@@ -10,14 +10,14 @@ The only destructive thing vetrina can ever do is delete a collection that it cr
 vetrina [--config <path>] <command>
 
 run [--dry-run]              run the scheduler until SIGTERM or SIGINT
-once <job|all> [--dry-run]   run one job, or every enabled job, now and print the report
+once <job|all> [--dry-run]   run one job, or every enabled scheduled job, now and print the report
 jobs                         list the jobs, their schedules and next run times
 check                        validate the config and the connection to Jellyfin
 health                       exit 0 when the daemon heartbeat is fresh
 --version                    print the version
 ```
 
-`once <job>` runs a job even when its module is disabled, which is the way to try a module before enabling it. `once all` runs only enabled jobs. `--dry-run` forces dry-run for that invocation; `dry_run = true` in the config forces it everywhere.
+`once <job>` runs a job even when its module is disabled, which is the way to try a module before enabling it. `once all` runs only enabled jobs that have a schedule. Manual jobs have no schedule, show up as `manual` in `jobs`, and run only through `once <job>`. `--dry-run` forces dry-run for that invocation; `dry_run = true` in the config forces it everywhere.
 
 Jobs: `posters`, `seasons`, `curator.classify`, `curator.shelves`. Jobs never overlap: the daemon runs them one at a time, and `once` refuses to start while another job holds the state directory.
 
@@ -41,9 +41,19 @@ The config file is TOML, read from `--config`, else `$VETRINA_CONFIG`, else `/co
 | `posters.schedule` | `30 4 * * *` | cron expression, five fields, in `timezone` |
 | `seasons.enabled` | `false` | enable seasonal collections |
 | `seasons.schedule` | `0 5 * * *` | cron expression |
+| `seasons.season` | none | the seasons, as `[[seasons.season]]` tables, see below |
 | `curator.enabled` | `false` | enable the LLM curator |
 | `curator.classify_schedule` | `0 3 * * *` | when titles are classified into seasons |
 | `curator.shelves_schedule` | `30 5 * * 1` | when weekly shelves are rebuilt |
+
+Each season has a `key` (lowercase letters, digits and dashes, unique), a `name` (the collection name people see) and an optional `hint` describing what belongs in it, which the curator hands to its classifier:
+
+```toml
+[[seasons.season]]
+key = "christmas"
+name = "Christmas"
+hint = "Christmas and winter holiday films: Santa, snow, family gatherings, end of year"
+```
 
 Secrets come only from the environment and are never printed:
 

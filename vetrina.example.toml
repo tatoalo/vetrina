@@ -21,6 +21,11 @@ schedule = "30 4 * * *"
 enabled = false
 schedule = "0 5 * * *"
 
+[[seasons.season]]
+key = "christmas"
+name = "Christmas"
+hint = "Christmas and winter holiday films: Santa, snow, family gatherings, end of year"
+
 [curator]
 enabled = false
 classify_schedule = "0 3 * * *"
