@@ -1,4 +1,5 @@
 mod config;
+mod likeness;
 mod pool;
 mod store;
 #[cfg(test)]
@@ -24,6 +25,7 @@ use store::{Content, Entry, Pools, Rotation, Store};
 
 const LOOKUP_BATCH: usize = 100;
 const MISSING_DAYS: i64 = 30;
+const TRIES: usize = 3;
 
 pub fn jobs(config: &Config) -> Vec<JobSpec> {
     vec![
@@ -37,6 +39,7 @@ struct Title {
     id: ItemId,
     label: String,
     tag: Option<String>,
+    blur: Option<String>,
     held: bool,
 }
 
@@ -51,6 +54,7 @@ impl Title {
             id: item.id,
             label: item.label(),
             tag: item.image_tag(ImageType::Primary).map(str::to_owned),
+            blur: item.blur_hash(ImageType::Primary).map(str::to_owned),
             held: item.locked || tagged,
         }
     }
@@ -167,29 +171,67 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
         let current = rotation
             .items
             .get(&title.id)
-            .and_then(|entry| entry.url.as_deref());
-        let Some(poster) = pool.next(current) else {
+            .and_then(|entry| entry.url.clone());
+        let Some(mut poster) = pool.next(current.as_deref()) else {
             report.skip();
             continue;
         };
+        let shown = match current.as_deref() {
+            Some(url) => pool.posters.iter().find(|shown| shown.url == url),
+            None => pool.jellyfin_pick.and_then(|at| pool.posters.get(at)),
+        };
+        let mut seen: Vec<&str> = shown.map(|shown| shown.url.as_str()).into_iter().collect();
         attempts += 1;
-        let outcome = apply(ctx, &store, &mut rotation, title, poster).await;
-        let entry = rotation.items.entry(title.id).or_default();
-        match outcome {
-            Ok((tag, content)) => {
-                report.change(
-                    Change::new("rotate", title.label.clone())
-                        .item(title.id)
-                        .detail(poster.describe()),
-                );
-                entry.rotated(now, tag, poster.url.clone(), content);
+        let (mut stays, mut stopped) = (None, false);
+        for tries in 1..=TRIES {
+            let outcome = apply(ctx, &store, &mut rotation, title, poster).await;
+            let entry = rotation.items.entry(title.id).or_default();
+            let blur = match outcome {
+                Ok(applied) => {
+                    entry.rotated(now, applied.tag, poster.url.clone(), applied.content);
+                    stays = Some(poster);
+                    applied.blur
+                }
+                Err(failure) => {
+                    report.error(format_args!("{}: {:#}", title.label, failure.error));
+                    entry.fail(now, failure.sent);
+                    None
+                }
+            };
+            if !saved(&store, &rotation, &mut report) {
+                stopped = true;
+                break;
             }
-            Err(failure) => {
-                report.error(format_args!("{}: {:#}", title.label, failure.error));
-                entry.fail(now, failure.sent);
+            let alike = title
+                .blur
+                .as_deref()
+                .zip(blur.as_deref())
+                .is_some_and(|(before, after)| likeness::alike(before, after));
+            if !alike || tries == TRIES {
+                break;
+            }
+            seen.push(&poster.url);
+            match pool.next(Some(&poster.url)) {
+                Some(next) if !seen.contains(&next.url.as_str()) => {
+                    debug!(
+                        item = %title.id,
+                        title = %title.label,
+                        poster = %poster.url,
+                        "passing over a poster that looks like the one on display"
+                    );
+                    poster = next;
+                }
+                _ => break,
             }
         }
-        if !saved(&store, &rotation, &mut report) {
+        if let Some(poster) = stays {
+            report.change(
+                Change::new("rotate", title.label.clone())
+                    .item(title.id)
+                    .detail(poster.describe()),
+            );
+        }
+        if stopped {
             break;
         }
     }
@@ -343,13 +385,20 @@ struct Failure {
     sent: bool,
 }
 
+#[derive(Default)]
+struct Applied {
+    tag: Option<String>,
+    content: Option<Content>,
+    blur: Option<String>,
+}
+
 async fn apply(
     ctx: &Context,
     store: &Store<'_>,
     rotation: &mut Rotation,
     title: &Title,
     poster: &Poster,
-) -> Result<(Option<String>, Option<Content>), Failure> {
+) -> Result<Applied, Failure> {
     let jellyfin = ctx.jellyfin();
     keep_original(ctx, store, title)
         .await
@@ -370,13 +419,18 @@ async fn apply(
             sent: true,
         })?;
     if ctx.dry_run() {
-        return Ok((None, None));
+        return Ok(Applied::default());
     }
-    let tag = match jellyfin.item(title.id).await {
-        Ok(item) => item.and_then(|item| item.image_tags.get(&ImageType::Primary).cloned()),
+    let (tag, blur) = match jellyfin.item(title.id).await {
+        Ok(item) => item.map_or((None, None), |item| {
+            (
+                item.image_tags.get(&ImageType::Primary).cloned(),
+                item.blur_hash(ImageType::Primary).map(str::to_owned),
+            )
+        }),
         Err(error) => {
             warn!(item = %title.id, error = %describe(&error), "cannot read the new poster tag");
-            None
+            (None, None)
         }
     };
     let content = match jellyfin.image(title.id, ImageType::Primary).await {
@@ -386,7 +440,7 @@ async fn apply(
             None
         }
     };
-    Ok((tag, content))
+    Ok(Applied { tag, content, blur })
 }
 
 async fn keep_original(ctx: &Context, store: &Store<'_>, title: &Title) -> anyhow::Result<()> {

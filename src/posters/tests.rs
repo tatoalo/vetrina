@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::pool::{Pool, Rules};
 use super::store::{Content, Entry, Rotation, Store};
-use super::{Calendar, Title, plan, restore, rotate};
+use super::{Calendar, Title, likeness, plan, restore, rotate};
 use crate::config::{Config, HttpConfig};
 use crate::http::Http;
 use crate::jellyfin::{Image, Mode, RemoteImage};
@@ -93,7 +93,62 @@ fn title(id: u32, tag: Option<&str>, held: bool) -> Title {
         id: ItemId::parse(&format!("{id:032x}")).expect("id"),
         label: format!("title {id}"),
         tag: tag.map(str::to_owned),
+        blur: None,
         held,
+    }
+}
+
+#[test]
+fn blur_hashes_tell_look_alike_posters_from_different_ones() {
+    let pairs = [
+        (
+            "d25ENr$*0#Nds;ofWqaf9uNH-UxGkCjZoKofI;f6oJWW",
+            "d25ENr$*0#Nds;ofWqaf9uNH-UxGkCjZoKofI;f6oJWW",
+            true,
+        ),
+        (
+            "dB8|V5IBM}~U^hw|My?Fadt7M|xZT1M{tQNJ57ozt6E2",
+            "dB8:;cIBM}~B^hxHM|?FjEt7M|xZT1M{tQNJ57ozt6E3",
+            true,
+        ),
+        (
+            "dF8qgS%N0L9G?cxZE3E1RhoHxtRitTf,aKsls%aeV[t7",
+            "dJ9*G,%O0K9aocs.W@M{9ZR*-oxYWBR-oc%NR3j@oead",
+            true,
+        ),
+        (
+            "dB8;riV@jZMx%zRQxZRjM|ofRjtQ9GofR+xu01bHofof",
+            "dTBgMJofM{WBIURjxuWBj[jtWBofxvofNGt700WBxufQ",
+            true,
+        ),
+        (
+            "dJGlk-WY1Q.TB@t8.8Nex^xvrpW:?Ht8t6xu4ms.tRRi",
+            "dQF6nf$I0LPXGKR;wgoh0:OYxurD^+xuM{R+w}ogb_OZ",
+            false,
+        ),
+        (
+            "d68pDX}?1IRk}Yn+J8of58I;$%xZACS|oxjG5S9^9vNa",
+            "dA9P[$bc0fi^Xnt8aJM{AH%LnOM{-:bINGRjWpof-UIp",
+            false,
+        ),
+        (
+            "dEBDA]?v~V?arVQ-DjD*oZ%LK6XT^hjFw^sms8aKw[oJ",
+            "d~KA{Ct7Mxs.~qoLRPoKx]aej[juWCWBt7oft7e:ofoL",
+            false,
+        ),
+        (
+            "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
+            "d25ENr$*0#Nds;ofWqaf9uNH-UxGkCjZoKofI;f6oJWW",
+            false,
+        ),
+        (
+            "d25ENr$*0#Nds;ofWqaf9uNH",
+            "d25ENr$*0#Nds;ofWqaf9uNH",
+            false,
+        ),
+    ];
+    for (current, new, alike) in pairs {
+        assert_eq!(likeness::alike(current, new), alike, "{current} / {new}");
     }
 }
 
