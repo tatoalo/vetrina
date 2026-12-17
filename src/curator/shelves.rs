@@ -12,6 +12,7 @@ use crate::jellyfin::Refusal;
 use crate::job::Context;
 use crate::model::{CollectionId, ItemId, LibraryItem};
 use crate::report::{Change, Report, describe};
+use crate::seasons::Season;
 
 const STATE_FILE: &str = "curator/shelves.json";
 const OVERVIEW_CHARS: usize = 120;
@@ -89,6 +90,13 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
             .map(|season| season.name.as_str()),
     );
     let avoid_set: HashSet<String> = avoid.iter().map(|name| fold(name)).collect();
+    let seasons = &ctx.config().seasons;
+    let today = ctx.now().date();
+    let on_screen: Vec<&Season> = seasons
+        .season
+        .iter()
+        .filter(|season| seasons.enabled && season.is_active(today))
+        .collect();
     let rules = Rules {
         count: config.shelf_count,
         min: config.shelf_min_titles,
@@ -103,7 +111,7 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
         .collect();
     let task = Task {
         name: "shelves",
-        system: system_prompt(&rules, config.shelf_language.trim(), &avoid),
+        system: system_prompt(&rules, config.shelf_language.trim(), &avoid, &on_screen),
         user: format!(
             "Catalogue ({COLUMNS}):\n{}",
             catalogue::numbered(lines.iter().map(String::as_str))
@@ -242,7 +250,7 @@ fn sample(items: &[LibraryItem], limit: usize, seed: i64) -> Vec<&LibraryItem> {
     chosen.into_iter().map(|at| &items[at]).collect()
 }
 
-fn system_prompt(rules: &Rules, language: &str, avoid: &[&str]) -> String {
+fn system_prompt(rules: &Rules, language: &str, avoid: &[&str], on_screen: &[&Season]) -> String {
     let mut text = format!(
         "You are the editor of a streaming service's home screen. From the catalogue, build {count} themed shelves, \
 the rows a streaming service shows such as \"Rainy Day Mysteries\" or \"Feel-Good Family Nights\".
@@ -264,6 +272,23 @@ Rules:
         text.push_str(&format!(
             "- Do not use these names or close variants: {}.\n",
             names.join(", ")
+        ));
+    }
+    if !on_screen.is_empty() {
+        let rows: Vec<String> = on_screen
+            .iter()
+            .map(|season| {
+                let name = catalogue::clean(&season.name);
+                match season.hint.as_deref().map(catalogue::clean) {
+                    Some(hint) if !hint.is_empty() => format!("\"{name}\" ({hint})"),
+                    _ => format!("\"{name}\""),
+                }
+            })
+            .collect();
+        text.push_str(&format!(
+            "- These seasonal rows are already on the home screen: {}. Do not build a shelf around the same theme as one of them, \
+and do not fill a shelf mostly with titles that belong on one of them; a single such title on a shelf with a different theme is fine.\n",
+            rows.join("; ")
         ));
     }
     text.push_str(
