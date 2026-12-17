@@ -108,11 +108,14 @@ fn plan_orders_never_changed_first_then_oldest_and_respects_outside_changes() {
         title(7, None, false),
         title(8, Some("t8"), false),
         title(9, Some("t9"), false),
+        title(10, Some("t10"), false),
+        title(11, Some("t11"), false),
     ];
     let entry = |days: i64, tag: Option<&str>| Entry {
-        changed: days_ago(days),
+        changed: Some(days_ago(days)),
         tag: tag.map(str::to_owned),
-        url: "u".into(),
+        url: Some("u".into()),
+        ..Entry::default()
     };
     let mut rotation = Rotation::default();
     rotation.items.insert(titles[2].id, entry(10, Some("t3")));
@@ -123,6 +126,21 @@ fn plan_orders_never_changed_first_then_oldest_and_respects_outside_changes() {
         .insert(titles[5].id, entry(30, Some("other")));
     rotation.items.insert(titles[7].id, entry(20, Some("t8")));
     rotation.items.insert(titles[8].id, entry(7, None));
+    rotation.items.insert(
+        titles[9].id,
+        Entry {
+            failed: Some(days_ago(2)),
+            ..entry(30, Some("t10"))
+        },
+    );
+    rotation.items.insert(
+        titles[10].id,
+        Entry {
+            failed: Some(days_ago(9)),
+            tag: Some("t11".into()),
+            ..Entry::default()
+        },
+    );
     let calendar = Calendar {
         today: now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         tz: jiff::tz::TimeZone::UTC,
@@ -134,14 +152,17 @@ fn plan_orders_never_changed_first_then_oldest_and_respects_outside_changes() {
     let mut never = [0, 1];
     never.sort_by_key(|&index| super::spread(titles[index].id));
     assert_eq!(due[..2], never);
-    assert_eq!(due[2..], [7, 2, 8]);
+    assert_eq!(due[2..], [7, 2, 10, 8]);
     assert!(noticed);
     assert_eq!(report.skipped, 2);
     assert_eq!(report.changes.len(), 1);
     assert_eq!(report.changes[0].action, "keep");
     assert_eq!(report.changes[0].item, Some(titles[4].id));
     let kept = &rotation.items[&titles[4].id];
-    assert_eq!((kept.changed, kept.tag.as_deref()), (now, Some("t5-new")));
+    assert_eq!(
+        (kept.changed, kept.tag.as_deref()),
+        (Some(now), Some("t5-new"))
+    );
     assert_eq!(rotation.items[&titles[8].id].tag.as_deref(), Some("t9"));
     assert_eq!(rotation.items[&titles[5].id].tag.as_deref(), Some("other"));
 }
@@ -170,6 +191,15 @@ fn context(
     }
 }
 
+fn changed(url: &str, tag: &str) -> Entry {
+    Entry {
+        changed: Some("2026-01-01T00:00:00Z".parse().expect("timestamp")),
+        tag: Some(tag.into()),
+        url: Some(url.into()),
+        ..Entry::default()
+    }
+}
+
 #[tokio::test]
 async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped() {
     let fallback = fake_jellyfin();
@@ -189,19 +219,13 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
     .await;
     let dir = TempDir::new();
     let state = StateStore::open(dir.path()).expect("state");
+    let store = Store::new(&state, true);
     let series = ItemId::parse(SERIES_A).expect("id");
     let mut seeded = Rotation::default();
-    seeded.items.insert(
-        series,
-        Entry {
-            changed: "2026-01-01T00:00:00Z".parse().expect("timestamp"),
-            tag: Some("before".into()),
-            url: "https://example.org/a.jpg".into(),
-        },
-    );
-    Store::new(&state, true)
-        .save_rotation(&seeded)
-        .expect("seed");
+    seeded
+        .items
+        .insert(series, changed("https://example.org/a.jpg", "before"));
+    store.save_rotation(&seeded).expect("seed");
 
     let live = context(
         &server,
@@ -226,20 +250,23 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
         report
             .errors
             .iter()
-            .all(|error| error.contains("could not be restored"))
+            .all(|error| error.contains("left alone"))
     );
     assert_eq!(report.changes.len(), 1);
     assert_eq!(report.changes[0].action, "keep");
-    assert!(
-        Store::new(&state, true)
-            .original_ids()
-            .expect("originals")
-            .is_empty()
-    );
-    let saved = Store::new(&state, true).rotation().expect("rotation");
+    assert!(store.original_ids().expect("originals").is_empty());
+    let saved = store.rotation().expect("rotation");
     assert_eq!(saved.items[&series].tag.as_deref(), Some("tag"));
+    let failed: Vec<ItemId> = saved
+        .items
+        .iter()
+        .filter(|(_, entry)| entry.failed.is_some() && entry.tag.as_deref() == Some("tag"))
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(failed.len(), 2);
 
     let before = std::fs::read(dir.path().join("posters/state.json")).expect("state file");
+    let seen = server.requests().len();
     let dry = context(
         &server,
         &dir,
@@ -247,19 +274,19 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
         true,
     );
     let report = rotate(&dry).await.expect("dry rotate");
-    assert_eq!(report.changes.len(), 2, "{report}");
-    assert!(
-        report
-            .changes
-            .iter()
-            .all(|change| change.action == "rotate")
-    );
-    assert!(
-        server
-            .requests()
-            .iter()
-            .all(|request| request.method == "GET")
-    );
+    assert!(report.changes.is_empty(), "{report}");
+    assert_eq!(report.errors.len(), 1, "{report}");
+    let requests = server.requests().split_off(seen);
+    assert!(requests.iter().all(|request| request.method == "GET"));
+    let looked_up: Vec<&str> = requests
+        .iter()
+        .filter(|r| r.path.ends_with("/RemoteImages"))
+        .map(|r| r.path.as_str())
+        .collect();
+    let [path] = looked_up[..] else {
+        panic!("one lookup expected: {looked_up:?}");
+    };
+    assert!(failed.iter().all(|id| !path.contains(&id.to_string())));
     let after = std::fs::read(dir.path().join("posters/state.json")).expect("state file");
     assert_eq!(before, after);
 }

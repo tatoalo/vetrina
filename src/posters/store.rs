@@ -19,12 +19,34 @@ pub struct Rotation {
     pub items: BTreeMap<ItemId, Entry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
-    pub changed: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
-    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<Timestamp>,
+}
+
+impl Entry {
+    pub fn rotated(&mut self, at: Timestamp, tag: Option<String>, url: String) {
+        self.changed = Some(at);
+        self.tag = tag;
+        self.url = Some(url);
+        self.failed = None;
+    }
+
+    pub fn fail(&mut self, at: Timestamp, tag: Option<String>) {
+        self.failed = Some(at);
+        self.tag = tag;
+    }
+
+    pub fn last_try(&self) -> Option<Timestamp> {
+        self.changed.max(self.failed)
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

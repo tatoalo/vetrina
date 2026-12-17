@@ -6,7 +6,7 @@ mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -20,7 +20,7 @@ use crate::report::{Change, Report, describe};
 
 pub use config::Config;
 use pool::{Pool, Poster, Rules};
-use store::{Entry, Pools, Rotation, Store};
+use store::{Pools, Rotation, Store};
 
 const LOOKUP_BATCH: usize = 100;
 
@@ -144,6 +144,14 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
                         title.label,
                         describe(&error)
                     ));
+                    rotation
+                        .items
+                        .entry(title.id)
+                        .or_default()
+                        .fail(now, title.tag.clone());
+                    if !saved(&store, &rotation, &mut report) {
+                        break;
+                    }
                     continue;
                 }
             }
@@ -154,32 +162,29 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
         let current = rotation
             .items
             .get(&title.id)
-            .map(|entry| entry.url.as_str());
+            .and_then(|entry| entry.url.as_deref());
         let Some(poster) = pool.next(current) else {
             report.skip();
             continue;
         };
         attempts += 1;
-        let tag = match apply(ctx, &store, title, poster).await {
-            Ok(tag) => tag,
-            Err(error) => {
-                report.error(format_args!("{}: {error:#}", title.label));
-                continue;
+        let outcome = apply(ctx, &store, title, poster).await;
+        let entry = rotation.items.entry(title.id).or_default();
+        match outcome {
+            Ok(tag) => {
+                report.change(
+                    Change::new("rotate", title.label.clone())
+                        .item(title.id)
+                        .detail(poster.describe()),
+                );
+                entry.rotated(now, tag, poster.url.clone());
             }
-        };
-        report.change(
-            Change::new("rotate", title.label.clone())
-                .item(title.id)
-                .detail(poster.describe()),
-        );
-        let entry = Entry {
-            changed: now,
-            tag,
-            url: poster.url.clone(),
-        };
-        rotation.items.insert(title.id, entry);
-        if let Err(error) = store.save_rotation(&rotation) {
-            report.error(format_args!("cannot save the rotation state: {error}"));
+            Err(failure) => {
+                report.error(format_args!("{}: {:#}", title.label, failure.error));
+                entry.fail(now, title.tag.clone().filter(|_| !failure.sent));
+            }
+        }
+        if !saved(&store, &rotation, &mut report) {
             break;
         }
     }
@@ -228,27 +233,28 @@ fn plan(
             report.skip();
             continue;
         };
-        match rotation.items.get_mut(&title.id) {
-            None => due.push((None, spread(title.id), index)),
-            Some(entry) if entry.tag.as_deref().is_some_and(|known| known != tag) => {
-                entry.tag = Some(tag.to_owned());
-                entry.changed = now;
-                noticed = true;
-                report.change(
-                    Change::new("keep", title.label.clone())
-                        .item(title.id)
-                        .detail("changed outside vetrina, cooldown restarted"),
-                );
-            }
-            Some(entry) => {
-                if entry.tag.is_none() {
-                    entry.tag = Some(tag.to_owned());
-                    noticed = true;
-                }
-                if calendar.days_since(entry.changed) >= i64::from(cooldown_days) {
-                    due.push((Some(entry.changed), spread(title.id), index));
-                }
-            }
+        let Some(entry) = rotation.items.get_mut(&title.id) else {
+            due.push((None, spread(title.id), index));
+            continue;
+        };
+        if entry.tag.as_deref().is_some_and(|known| known != tag) {
+            entry.tag = Some(tag.to_owned());
+            entry.changed = Some(now);
+            noticed = true;
+            report.change(
+                Change::new("keep", title.label.clone())
+                    .item(title.id)
+                    .detail("changed outside vetrina, cooldown restarted"),
+            );
+            continue;
+        }
+        if entry.tag.is_none() {
+            entry.tag = Some(tag.to_owned());
+            noticed = true;
+        }
+        let last = entry.last_try();
+        if last.is_none_or(|last| calendar.days_since(last) >= i64::from(cooldown_days)) {
+            due.push((last, spread(title.id), index));
         }
     }
     due.sort_unstable();
@@ -263,23 +269,35 @@ fn spread(id: ItemId) -> u64 {
         })
 }
 
+fn saved(store: &Store<'_>, rotation: &Rotation, report: &mut Report) -> bool {
+    store
+        .save_rotation(rotation)
+        .map_err(|error| report.error(format_args!("cannot save the rotation state: {error}")))
+        .is_ok()
+}
+
+struct Failure {
+    error: anyhow::Error,
+    sent: bool,
+}
+
 async fn apply(
     ctx: &Context,
     store: &Store<'_>,
     title: &Title,
     poster: &Poster,
-) -> anyhow::Result<Option<String>> {
+) -> Result<Option<String>, Failure> {
     let jellyfin = ctx.jellyfin();
-    if !ctx.dry_run() && !store.has_original(title.id)? {
-        let original = jellyfin
-            .image(title.id, ImageType::Primary)
-            .await?
-            .ok_or_else(|| anyhow!("the current poster is gone"))?;
-        store.save_original(title.id, &restorable(original)?)?;
-    }
+    keep_original(ctx, store, title)
+        .await
+        .map_err(|error| Failure { error, sent: false })?;
     jellyfin
         .download_remote_image(title.id, ImageType::Primary, &poster.url)
-        .await?;
+        .await
+        .map_err(|error| Failure {
+            error: anyhow::Error::new(error).context("cannot set the new poster"),
+            sent: true,
+        })?;
     if ctx.dry_run() {
         return Ok(None);
     }
@@ -290,6 +308,21 @@ async fn apply(
             Ok(None)
         }
     }
+}
+
+async fn keep_original(ctx: &Context, store: &Store<'_>, title: &Title) -> anyhow::Result<()> {
+    if store.has_original(title.id)? {
+        return Ok(());
+    }
+    let original = ctx
+        .jellyfin()
+        .image(title.id, ImageType::Primary)
+        .await
+        .context("cannot read the current poster, so it is left alone")?
+        .ok_or_else(|| anyhow!("the current poster is not on the server, so it is left alone"))?;
+    store
+        .save_original(title.id, &restorable(original)?)
+        .context("cannot save the current poster, so it is left alone")
 }
 
 fn restorable(image: Image) -> anyhow::Result<Image> {
