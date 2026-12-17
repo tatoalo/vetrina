@@ -25,7 +25,22 @@ fn mutating(server: &MockServer) -> Vec<String> {
 
 #[tokio::test]
 async fn delete_collection_refuses_anything_but_an_owned_boxset() {
-    let server = MockServer::start(fake_jellyfin()).await;
+    let lingering = Arc::new(AtomicBool::new(true));
+    let fake = fake_jellyfin();
+    let server = MockServer::start({
+        let lingering = Arc::clone(&lingering);
+        move |request| {
+            if request.path == "/Environment/DirectoryContents"
+                && lingering.swap(false, Ordering::SeqCst)
+            {
+                return Reply::json(serde_json::json!([
+                    { "Name": "Ours [boxset]", "Path": "/config/data/collections/Ours [boxset]", "Type": "Directory" }
+                ]));
+            }
+            fake(request)
+        }
+    })
+    .await;
     let state = TempDir::new();
     let jellyfin = client(&server, &state, Mode::Live).await;
 
@@ -59,7 +74,9 @@ async fn delete_collection_refuses_anything_but_an_owned_boxset() {
         mutating(&server),
         [
             "POST /Collections".to_owned(),
-            format!("DELETE /Items/{NEW_BOXSET}")
+            format!("DELETE /Items/{NEW_BOXSET}"),
+            "POST /Collections".to_owned(),
+            format!("DELETE /Items/{NEW_BOXSET}"),
         ]
     );
 }

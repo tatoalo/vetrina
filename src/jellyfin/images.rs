@@ -49,6 +49,7 @@ impl Client {
         url: &str,
     ) -> Result<(), Error> {
         self.ensure_writable(&[id]).await?;
+        self.touch(id);
         let query = Query::new().with("type", kind).with("imageUrl", url);
         self.mutate(
             format!("set the {kind} image of {id} from {url}"),
@@ -87,6 +88,7 @@ impl Client {
             return Err(Error::Unsupported("uploads need an image/* content type"));
         }
         self.ensure_writable(&[id]).await?;
+        self.touch(id);
         let upload = Upload {
             content_type: image.content_type.clone(),
             bytes: Bytes::from(base64(&image.bytes)),

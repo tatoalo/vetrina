@@ -248,6 +248,7 @@ fn respond(request: &Request, fake: &Mutex<Fake>) -> Reply {
             { "Name": "Shows", "ItemId": SHOWS, "CollectionType": "tvshows", "Locations": ["/media/shows"] },
             { "Name": "YouTube", "ItemId": YOUTUBE, "CollectionType": "movies", "Locations": ["/media/youtube"] },
         ])),
+        ("GET", ["Environment", "DirectoryContents"]) => Reply::json(json!([])),
         ("GET", ["Users"]) => Reply::json(json!([
             { "Id": "50000000000000000000000000000001", "Name": "admin", "Policy": { "IsAdministrator": true } },
         ])),

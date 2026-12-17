@@ -149,6 +149,13 @@ pub struct ItemSummary {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+pub(crate) struct DirectoryEntry {
+    #[serde(default, deserialize_with = "nullable")]
+    pub(crate) path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 pub(crate) struct Listed {
     pub(crate) id: ItemId,
     #[serde(default, deserialize_with = "nullable")]

@@ -207,6 +207,10 @@ async fn collection_round_trip() {
     deleted.expect("delete");
     assert!(client.item(id.item_id()).await.expect("lookup").is_none());
     assert!(
+        !Raw::new(&server).folder_exists(&name).await,
+        "the collection's folder outlived the delete"
+    );
+    assert!(
         client
             .collections()
             .await
@@ -415,6 +419,27 @@ impl Raw {
         assert!(fetched.status.is_success(), "{}", fetched.status);
         let created: serde_json::Value = serde_json::from_slice(&fetched.body).expect("json");
         ItemId::parse(created["Id"].as_str().expect("Id")).expect("id")
+    }
+
+    async fn folder_exists(&self, name: &str) -> bool {
+        let url = reqwest::Url::parse_with_params(
+            &self.url.join("/Environment/DirectoryContents"),
+            [
+                ("path", "/config/data/collections"),
+                ("includeDirectories", "true"),
+            ],
+        )
+        .expect("url");
+        let request = self
+            .http
+            .client()
+            .get(url)
+            .header("Authorization", &self.auth);
+        let fetched = self.http.fetch(request).await.expect("list folders");
+        assert!(fetched.status.is_success(), "{}", fetched.status);
+        let entries: Vec<serde_json::Value> = serde_json::from_slice(&fetched.body).expect("json");
+        let folder = format!("{name} [boxset]");
+        entries.iter().any(|entry| entry["Name"] == folder.as_str())
     }
 
     async fn delete(&self, id: ItemId, client: &Client) {

@@ -8,9 +8,11 @@ mod scan;
 mod tests;
 mod types;
 
+use std::collections::HashMap;
 use std::fmt::{self, Display};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use bytes::Bytes;
 use reqwest::Method;
@@ -139,6 +141,7 @@ struct Inner {
     owned: Owned,
     placeholders: AtomicU32,
     user: OnceCell<ItemId>,
+    touched: Mutex<HashMap<ItemId, Instant>>,
 }
 
 #[derive(Debug)]
@@ -239,6 +242,7 @@ impl Client {
                 owned,
                 placeholders: AtomicU32::new(0),
                 user: OnceCell::new(),
+                touched: Mutex::new(HashMap::new()),
             }),
             scope: None,
         };
@@ -399,6 +403,25 @@ impl Client {
                     .ok_or(Error::Unsupported("the server has no users"))
             })
             .await
+            .copied()
+    }
+
+    fn touch(&self, id: ItemId) {
+        if !self.is_dry_run() {
+            self.inner
+                .touched
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id, Instant::now());
+        }
+    }
+
+    fn touched_at(&self, id: ItemId) -> Option<Instant> {
+        self.inner
+            .touched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
             .copied()
     }
 

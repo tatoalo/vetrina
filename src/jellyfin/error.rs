@@ -35,6 +35,10 @@ pub enum Error {
         "Jellyfin put \"{name}\" into the existing collection {id} instead of creating a new one; vetrina did not take it over, check that collection by hand"
     )]
     Collided { id: ItemId, name: String },
+    #[error(
+        "Jellyfin removed the collection {id} but its folder {path} stayed on disk, so the next library scan would bring the collection back; remove that folder by hand"
+    )]
+    Lingering { id: ItemId, path: String },
     #[error("unsupported request: {0}")]
     Unsupported(&'static str),
     #[error(transparent)]
