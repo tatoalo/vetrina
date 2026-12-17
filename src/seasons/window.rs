@@ -32,9 +32,13 @@ impl Window {
         let start = self.from.on(year)?;
         let end = self.until.on(year)?;
         if end >= start {
-            Some((start, end))
-        } else {
-            Some((start, self.until.on(year.checked_add(1)?)?))
+            return Some((start, end));
+        }
+        match (self.from, self.until) {
+            (Bound::Day { .. }, Bound::Day { .. }) => {
+                Some((start, self.until.on(year.checked_add(1)?)?))
+            }
+            _ => None,
         }
     }
 }
@@ -196,9 +200,12 @@ mod tests {
             ("easter-14..easter+1", date(2027, 3, 30), false),
             ("easter..easter", date(2026, 4, 5), true),
             ("easter..easter", date(2026, 4, 6), false),
-            ("12-26..easter-47", date(2027, 1, 15), true),
-            ("12-26..easter-47", date(2027, 2, 9), true),
-            ("12-26..easter-47", date(2027, 2, 10), false),
+            ("easter..04-10", date(2027, 3, 28), true),
+            ("easter..04-10", date(2027, 4, 10), true),
+            ("easter..04-10", date(2027, 4, 11), false),
+            ("easter..04-10", date(2038, 4, 25), false),
+            ("easter..04-10", date(2038, 12, 1), false),
+            ("12-26..easter-47", date(2027, 1, 15), false),
             ("easter-120..easter-100", date(2026, 11, 28), true),
             ("02-29..03-01", date(2027, 2, 28), true),
             ("02-29..03-01", date(2028, 2, 28), false),
