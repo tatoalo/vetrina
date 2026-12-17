@@ -193,6 +193,12 @@ impl Config {
         }
         let mut keys = HashSet::new();
         for season in &self.seasons.season {
+            if season.name.trim().is_empty() {
+                return Err((
+                    "seasons.season",
+                    format!("gives the key `{}` an empty name", season.key.as_str()),
+                ));
+            }
             if !keys.insert(season.key.as_str()) {
                 return Err((
                     "seasons.season",
