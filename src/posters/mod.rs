@@ -23,6 +23,7 @@ use pool::{Pool, Poster, Rules};
 use store::{Pools, Rotation, Store};
 
 const LOOKUP_BATCH: usize = 100;
+const MISSING_DAYS: i64 = 30;
 
 pub fn jobs(config: &Config) -> Vec<JobSpec> {
     vec![
@@ -98,7 +99,16 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
         tz: ctx.timezone().clone(),
     };
 
-    forget_missing(ctx, &store, &mut rotation, &titles, &mut report).await?;
+    track_missing(
+        ctx,
+        &store,
+        &mut rotation,
+        &titles,
+        &calendar,
+        now,
+        &mut report,
+    )
+    .await?;
     let (due, kept, noticed) = plan(
         &titles,
         &mut rotation,
@@ -349,11 +359,13 @@ fn restorable(image: Image) -> anyhow::Result<Image> {
     Ok(image)
 }
 
-async fn forget_missing(
+async fn track_missing(
     ctx: &Context,
     store: &Store<'_>,
     rotation: &mut Rotation,
     titles: &[Title],
+    calendar: &Calendar,
+    now: Timestamp,
     report: &mut Report,
 ) -> anyhow::Result<()> {
     let mut tracked: Vec<ItemId> = rotation.items.keys().copied().collect();
@@ -366,40 +378,62 @@ async fn forget_missing(
         .copied()
         .filter(|id| !scanned.contains(id))
         .collect();
-    if unseen.is_empty() {
-        return Ok(());
-    }
-    let existing = match existing(ctx, &unseen).await {
-        Ok(existing) => existing,
-        Err(error) => {
-            report.error(format_args!(
-                "cannot check which titles still exist: {}",
-                describe(&error)
-            ));
-            return Ok(());
-        }
+    let existing = if unseen.is_empty() {
+        Some(HashSet::new())
+    } else {
+        existing(ctx, &unseen)
+            .await
+            .map_err(|error| {
+                report.error(format_args!(
+                    "cannot check which titles still exist: {}",
+                    describe(&error)
+                ));
+            })
+            .ok()
     };
-    let gone: Vec<ItemId> = unseen
-        .into_iter()
-        .filter(|id| !existing.contains(id))
-        .collect();
-    if gone.is_empty() {
-        return Ok(());
+    let mut noticed = false;
+    let mut absent = 0;
+    let mut forget = Vec::new();
+    for id in &tracked {
+        let present = match &existing {
+            _ if scanned.contains(id) => true,
+            Some(existing) => existing.contains(id),
+            None => continue,
+        };
+        if present {
+            if let Some(entry) = rotation.items.get_mut(id)
+                && entry.missing.take().is_some()
+            {
+                noticed = true;
+            }
+            continue;
+        }
+        absent += 1;
+        let entry = rotation.items.entry(*id).or_default();
+        let since = *entry.missing.get_or_insert_with(|| {
+            noticed = true;
+            info!(item = %id, "a title vetrina tracks is not on the server; it is forgotten after {MISSING_DAYS} days");
+            now
+        });
+        if calendar.days_since(since) >= MISSING_DAYS {
+            forget.push(*id);
+        }
     }
-    if gone.len() == tracked.len() && tracked.len() > 1 {
+    if absent == tracked.len() && absent > 1 {
         report.error(format_args!(
-            "none of the {} titles vetrina changed exist on this server; keeping their saved originals in case this is the wrong server",
-            tracked.len()
+            "none of the {absent} titles vetrina tracks exist on this server; keeping their saved originals in case this is the wrong server"
         ));
-        return Ok(());
+        forget.clear();
     }
-    for id in &gone {
+    for id in &forget {
         rotation.items.remove(id);
     }
-    store.save_rotation(rotation)?;
-    for id in &gone {
+    if noticed || !forget.is_empty() {
+        store.save_rotation(rotation)?;
+    }
+    for id in &forget {
         store.remove_original(*id)?;
-        info!(item = %id, dry_run = ctx.dry_run(), "forgetting a title that is no longer on the server");
+        info!(item = %id, dry_run = ctx.dry_run(), "forgetting a title that has been missing from the server for {MISSING_DAYS} days");
     }
     Ok(())
 }

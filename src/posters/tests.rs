@@ -242,14 +242,30 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
     let state = StateStore::open(dir.path()).expect("state");
     let store = Store::new(&state, true);
     let series = ItemId::parse(SERIES_A).expect("id");
+    let gone = ItemId::parse("20000000000000000000000000000009").expect("id");
+    let long_gone = ItemId::parse("2000000000000000000000000000000a").expect("id");
     let mut seeded = Rotation::default();
+    seeded.items.insert(
+        series,
+        Entry {
+            missing: Some(days_ago(5)),
+            ..changed("https://example.org/a.jpg", "before")
+        },
+    );
     seeded
         .items
-        .insert(series, changed("https://example.org/a.jpg", "before"));
+        .insert(gone, changed("https://example.org/b.jpg", "tag"));
+    seeded.items.insert(
+        long_gone,
+        Entry {
+            missing: Some(days_ago(31)),
+            ..Entry::default()
+        },
+    );
     store.save_rotation(&seeded).expect("seed");
-    store
-        .save_original(series, &original())
-        .expect("seed original");
+    for id in [series, gone, long_gone] {
+        store.save_original(id, &original()).expect("seed original");
+    }
 
     let live = context(
         &server,
@@ -278,9 +294,11 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
     );
     assert_eq!(report.changes.len(), 1);
     assert_eq!(report.changes[0].action, "keep");
-    assert!(store.original_ids().expect("originals").is_empty());
+    assert_eq!(store.original_ids().expect("originals"), [gone]);
     let saved = store.rotation().expect("rotation");
-    assert!(saved.items[&series].kept.is_some());
+    assert!(saved.items[&series].kept.is_some() && saved.items[&series].missing.is_none());
+    assert!(saved.items[&gone].missing.is_some());
+    assert!(!saved.items.contains_key(&long_gone));
     let failed: Vec<ItemId> = saved
         .items
         .iter()

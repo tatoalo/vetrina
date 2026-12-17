@@ -31,6 +31,8 @@ pub struct Entry {
     pub failed: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<Timestamp>,
 }
 
 impl Entry {
