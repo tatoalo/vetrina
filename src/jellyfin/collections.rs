@@ -13,7 +13,6 @@ const MEMBER_BATCH: usize = 100;
 const DELETE_ATTEMPTS: u32 = 3;
 const DELETE_SETTLE: Duration = Duration::from_secs(1);
 const FOLDER_SUFFIX: &str = " [boxset]";
-const REVIVE_ATTEMPTS: u32 = 2;
 const CLOCK_SLACK: Duration = Duration::from_secs(1);
 #[cfg(not(test))]
 const SAVE_SETTLE: Duration = Duration::from_secs(3);
@@ -205,7 +204,6 @@ impl Client {
             .into());
         }
         let mut attempt = 0;
-        let mut revived = 0;
         loop {
             self.settle(item_id, item.date_created).await;
             let deleted = self
@@ -225,19 +223,14 @@ impl Client {
                         self.inner.owned.remove(item_id)?;
                         return Ok(());
                     };
-                    if !self.folder_exists(path).await? {
-                        self.inner.owned.remove(item_id)?;
-                        return Ok(());
-                    }
-                    if revived == REVIVE_ATTEMPTS {
+                    if self.folder_exists(path).await? {
                         return Err(Error::Lingering {
                             id: item_id,
                             path: path.to_owned(),
                         });
                     }
-                    revived += 1;
-                    warn!(%id, path, "the collection's folder outlived the delete; recreating it to delete it again");
-                    self.revive(item_id, path).await?;
+                    self.inner.owned.remove(item_id)?;
+                    return Ok(());
                 }
                 Some(_) if attempt >= DELETE_ATTEMPTS => {
                     return Err(Error::Unsupported(
@@ -300,34 +293,6 @@ impl Client {
         Ok(entries
             .iter()
             .any(|entry| entry.path.trim_end_matches(['/', '\\']) == folder))
-    }
-
-    async fn revive(&self, id: ItemId, path: &str) -> Result<(), Error> {
-        let name = folder_name(path);
-        let revived = self
-            .mutate(
-                format!("recreate the collection folder {path} to delete it"),
-                Mutation::post("/Collections", Query::new().with("name", name))
-                    .retry(Retry::UnlessSent),
-            )
-            .await?;
-        if let Some(fetched) = revived {
-            let created: CreatedCollection = decode("/Collections", &fetched.body)?;
-            self.touch(created.id);
-            if created.id != id {
-                error!(
-                    expected = %id,
-                    created = %created.id,
-                    path,
-                    "recreating a leftover collection folder made a different collection"
-                );
-                return Err(Error::Lingering {
-                    id,
-                    path: path.to_owned(),
-                });
-            }
-        }
-        Ok(())
     }
 
     async fn add_members(&self, id: CollectionId, members: &[ItemId]) -> Result<(), Error> {

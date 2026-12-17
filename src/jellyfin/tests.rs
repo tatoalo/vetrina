@@ -30,8 +30,7 @@ async fn delete_collection_refuses_anything_but_an_owned_boxset() {
     let server = MockServer::start({
         let lingering = Arc::clone(&lingering);
         move |request| {
-            if request.path == "/Environment/DirectoryContents"
-                && lingering.swap(false, Ordering::SeqCst)
+            if request.path == "/Environment/DirectoryContents" && lingering.load(Ordering::SeqCst)
             {
                 return Reply::json(serde_json::json!([
                     { "Name": "Ours [boxset]", "Path": "/config/data/collections/Ours [boxset]", "Type": "Directory" }
@@ -69,12 +68,17 @@ async fn delete_collection_refuses_anything_but_an_owned_boxset() {
         .await
         .expect("create");
     assert_eq!(created, CollectionId::new(id(NEW_BOXSET)));
+    for _ in 0..2 {
+        assert!(matches!(
+            jellyfin.delete_collection(created).await,
+            Err(Error::Lingering { .. })
+        ));
+    }
+    lingering.store(false, Ordering::SeqCst);
     jellyfin.delete_collection(created).await.expect("delete");
     assert_eq!(
         mutating(&server),
         [
-            "POST /Collections".to_owned(),
-            format!("DELETE /Items/{NEW_BOXSET}"),
             "POST /Collections".to_owned(),
             format!("DELETE /Items/{NEW_BOXSET}"),
         ]
