@@ -6,7 +6,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 
 use super::pool::{Pool, Rules};
-use super::store::{Entry, Rotation, Store};
+use super::store::{Content, Entry, Rotation, Store};
 use super::{Calendar, Title, plan, restore, rotate};
 use crate::config::{Config, HttpConfig};
 use crate::http::Http;
@@ -140,7 +140,6 @@ fn plan_orders_never_changed_first_then_oldest_and_respects_outside_changes() {
         titles[10].id,
         Entry {
             failed: Some(days_ago(9)),
-            tag: Some("t11".into()),
             ..Entry::default()
         },
     );
@@ -150,31 +149,14 @@ fn plan_orders_never_changed_first_then_oldest_and_respects_outside_changes() {
     };
     let mut report = Report::new("posters", false);
 
-    let (due, kept, noticed) = plan(&titles, &mut rotation, &calendar, now, 7, &mut report);
+    let due = plan(&titles, &rotation, &calendar, 7, &mut report);
 
     let mut never = [0, 1];
     never.sort_by_key(|&index| super::spread(titles[index].id));
     assert_eq!(due[..2], never);
-    assert_eq!(due[2..], [7, 2, 10, 8]);
-    assert!(noticed);
-    assert_eq!(kept, [titles[4].id]);
-    assert_eq!(report.skipped, 2);
-    assert_eq!(report.changes.len(), 1);
-    assert_eq!(report.changes[0].action, "keep");
-    assert_eq!(report.changes[0].item, Some(titles[4].id));
-    let marked = &rotation.items[&titles[4].id];
-    assert_eq!(
-        (marked.kept, marked.tag.as_deref()),
-        (Some(now), Some("t5-new"))
-    );
-    assert_eq!(rotation.items[&titles[8].id].tag.as_deref(), Some("t9"));
-    assert_eq!(rotation.items[&titles[5].id].tag.as_deref(), Some("other"));
-
-    let mut later = Report::new("posters", false);
-    let (due, kept, _) = plan(&titles, &mut rotation, &calendar, now, 7, &mut later);
-    assert!(kept.is_empty() && later.changes.is_empty(), "{later}");
-    assert_eq!(later.skipped, 3);
-    assert!(!due.contains(&4));
+    assert_eq!(due[2..], [7, 2, 10]);
+    assert_eq!(report.skipped, 4);
+    assert!(report.changes.is_empty());
 }
 
 fn context(
@@ -249,6 +231,9 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
         series,
         Entry {
             missing: Some(days_ago(5)),
+            content: Some(Content::of(
+                json!({ "not": "an image" }).to_string().as_bytes(),
+            )),
             ..changed("https://example.org/a.jpg", "before")
         },
     );
@@ -292,17 +277,20 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
             .iter()
             .all(|error| error.contains("left alone"))
     );
-    assert_eq!(report.changes.len(), 1);
-    assert_eq!(report.changes[0].action, "keep");
-    assert_eq!(store.original_ids().expect("originals"), [gone]);
+    assert!(report.changes.is_empty(), "{report}");
+    assert_eq!(store.original_ids().expect("originals"), [series, gone]);
     let saved = store.rotation().expect("rotation");
-    assert!(saved.items[&series].kept.is_some() && saved.items[&series].missing.is_none());
+    let entry = &saved.items[&series];
+    assert_eq!(
+        (entry.kept, entry.missing, entry.tag.as_deref()),
+        (None, None, Some("tag"))
+    );
     assert!(saved.items[&gone].missing.is_some());
     assert!(!saved.items.contains_key(&long_gone));
     let failed: Vec<ItemId> = saved
         .items
         .iter()
-        .filter(|(_, entry)| entry.failed.is_some() && entry.tag.as_deref() == Some("tag"))
+        .filter(|(_, entry)| entry.failed.is_some() && entry.tag.is_none())
         .map(|(id, _)| *id)
         .collect();
     assert_eq!(failed.len(), 2);
@@ -316,7 +304,12 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
         true,
     );
     let report = rotate(&dry).await.expect("dry rotate");
-    assert!(report.changes.is_empty(), "{report}");
+    let rotated: Vec<(&str, Option<ItemId>)> = report
+        .changes
+        .iter()
+        .map(|change| (change.action, change.item))
+        .collect();
+    assert_eq!(rotated, [("rotate", Some(series))], "{report}");
     assert_eq!(report.errors.len(), 1, "{report}");
     let requests = server.requests().split_off(seen);
     assert!(requests.iter().all(|request| request.method == "GET"));
@@ -325,47 +318,62 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
         .filter(|r| r.path.ends_with("/RemoteImages"))
         .map(|r| r.path.as_str())
         .collect();
-    let [path] = looked_up[..] else {
-        panic!("one lookup expected: {looked_up:?}");
-    };
-    assert!(failed.iter().all(|id| !path.contains(&id.to_string())));
+    assert_eq!(looked_up.len(), 2);
+    assert!(
+        failed
+            .iter()
+            .all(|id| { looked_up.iter().all(|path| !path.contains(&id.to_string())) })
+    );
     let after = std::fs::read(dir.path().join("posters/state.json")).expect("state file");
     assert_eq!(before, after);
 }
 
 #[tokio::test]
 async fn restore_leaves_posters_changed_by_hand_and_survives_a_corrupt_state() {
-    let server = MockServer::start(fake_jellyfin()).await;
+    let fallback = fake_jellyfin();
+    let server = MockServer::start(move |request| {
+        if request.method == "GET" && request.path == format!("/Items/{MOVIE_B}/Images/Primary") {
+            return Reply::json(json!("hand"));
+        }
+        if request.method == "GET" && request.path == format!("/Items/{MOVIE_C}/Images/Primary") {
+            return Reply::json(json!("vetrina"));
+        }
+        fallback(request)
+    })
+    .await;
     let dir = TempDir::new();
     let state = StateStore::open(dir.path()).expect("state");
     let store = Store::new(&state, true);
-    let [rotated, by_hand, failed, kept] =
+    let [rotated, by_hand, touched, unknown] =
         [MOVIE_A, MOVIE_B, MOVIE_C, SERIES_A].map(|id| ItemId::parse(id).expect("id"));
+    let ours = Some(Content::of(json!("vetrina").to_string().as_bytes()));
     let mut seeded = Rotation::default();
     seeded.items.insert(rotated, changed("u", "tag"));
-    seeded.items.insert(by_hand, changed("u", "vetrina"));
     seeded.items.insert(
-        failed,
+        by_hand,
         Entry {
-            failed: Some(days_ago(1)),
-            tag: Some("tag".into()),
-            ..Entry::default()
+            content: ours,
+            ..changed("u", "ours")
         },
     );
     seeded.items.insert(
-        kept,
+        touched,
+        Entry {
+            content: ours,
+            ..changed("u", "ours")
+        },
+    );
+    seeded.items.insert(
+        unknown,
         Entry {
             kept: Some(days_ago(1)),
-            ..changed("u", "tag")
+            ..changed("u", "ours")
         },
     );
     store.save_rotation(&seeded).expect("seed");
-    store
-        .save_original(rotated, &original())
-        .expect("seed original");
-    store
-        .save_original(by_hand, &original())
-        .expect("seed original");
+    for id in [rotated, by_hand, touched, unknown] {
+        store.save_original(id, &original()).expect("seed original");
+    }
     let uploads = || -> Vec<String> {
         server
             .requests()
@@ -382,7 +390,6 @@ async fn restore_leaves_posters_changed_by_hand_and_survives_a_corrupt_state() {
         false,
     );
     let report = restore(&live).await.expect("restore");
-    assert!(report.is_ok(), "{report}");
     let actions: Vec<(&str, Option<ItemId>)> = report
         .changes
         .iter()
@@ -390,18 +397,32 @@ async fn restore_leaves_posters_changed_by_hand_and_survives_a_corrupt_state() {
         .collect();
     assert_eq!(
         actions,
-        [("restore", Some(rotated)), ("keep", Some(by_hand))]
+        [
+            ("restore", Some(rotated)),
+            ("keep", Some(by_hand)),
+            ("restore", Some(touched))
+        ]
     );
-    assert_eq!(uploads(), [format!("/Items/{rotated}/Images/Primary")]);
-    assert!(store.original_ids().expect("originals").is_empty());
-    assert!(store.rotation().expect("rotation").items.is_empty());
+    assert_eq!(report.errors.len(), 1, "{report}");
+    assert!(report.errors[0].contains("no record"), "{report}");
+    assert_eq!(
+        uploads(),
+        [rotated, touched].map(|id| format!("/Items/{id}/Images/Primary"))
+    );
+    assert_eq!(store.original_ids().expect("originals"), [unknown]);
+    let left: Vec<ItemId> = store
+        .rotation()
+        .expect("rotation")
+        .items
+        .into_keys()
+        .collect();
+    assert_eq!(left, [unknown]);
 
-    store.save_original(failed, &original()).expect("original");
+    store.save_original(rotated, &original()).expect("original");
     std::fs::write(dir.path().join("posters/state.json"), b"{").expect("corrupt state");
     let report = restore(&live).await.expect("restore");
     assert!(report.is_ok(), "{report}");
-    assert_eq!(report.changes.len(), 1);
-    assert_eq!(report.changes[0].item, Some(failed));
-    assert_eq!(uploads().len(), 2);
+    assert_eq!(report.changes.len(), 2);
+    assert_eq!(uploads().len(), 4);
     assert!(store.original_ids().expect("originals").is_empty());
 }

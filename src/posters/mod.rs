@@ -20,7 +20,7 @@ use crate::report::{Change, Report, describe};
 
 pub use config::Config;
 use pool::{Pool, Poster, Rules};
-use store::{Pools, Rotation, Store};
+use store::{Content, Entry, Pools, Rotation, Store};
 
 const LOOKUP_BATCH: usize = 100;
 const MISSING_DAYS: i64 = 30;
@@ -109,20 +109,16 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
         &mut report,
     )
     .await?;
-    let (due, kept, noticed) = plan(
+    if recheck(ctx, &mut rotation, &titles, now, &mut report).await {
+        store.save_rotation(&rotation)?;
+    }
+    let due = plan(
         &titles,
-        &mut rotation,
+        &rotation,
         &calendar,
-        now,
         config.cooldown_days,
         &mut report,
     );
-    if noticed {
-        store.save_rotation(&rotation)?;
-    }
-    for id in kept {
-        store.remove_original(id)?;
-    }
 
     let budget = usize::try_from(config.max_per_run).unwrap_or(usize::MAX);
     debug!(
@@ -157,11 +153,7 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
                         title.label,
                         describe(&error)
                     ));
-                    rotation
-                        .items
-                        .entry(title.id)
-                        .or_default()
-                        .fail(now, title.tag.clone());
+                    rotation.items.entry(title.id).or_default().fail(now, false);
                     if !saved(&store, &rotation, &mut report) {
                         break;
                     }
@@ -184,17 +176,17 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
         let outcome = apply(ctx, &store, title, poster).await;
         let entry = rotation.items.entry(title.id).or_default();
         match outcome {
-            Ok(tag) => {
+            Ok((tag, content)) => {
                 report.change(
                     Change::new("rotate", title.label.clone())
                         .item(title.id)
                         .detail(poster.describe()),
                 );
-                entry.rotated(now, tag, poster.url.clone());
+                entry.rotated(now, tag, poster.url.clone(), content);
             }
             Err(failure) => {
                 report.error(format_args!("{}: {:#}", title.label, failure.error));
-                entry.fail(now, title.tag.clone().filter(|_| !failure.sent));
+                entry.fail(now, failure.sent);
             }
         }
         if !saved(&store, &rotation, &mut report) {
@@ -231,44 +223,96 @@ async fn scan(ctx: &Context, skip_tag: &str) -> Result<Option<Vec<Title>>, jelly
     Ok(Some(titles))
 }
 
+async fn recheck(
+    ctx: &Context,
+    rotation: &mut Rotation,
+    titles: &[Title],
+    now: Timestamp,
+    report: &mut Report,
+) -> bool {
+    let mut noticed = false;
+    for title in titles.iter().filter(|title| !title.held) {
+        if ctx.cancelled() {
+            break;
+        }
+        let (Some(tag), Some(entry)) = (title.tag.as_deref(), rotation.items.get_mut(&title.id))
+        else {
+            continue;
+        };
+        if entry.kept.is_some()
+            || entry.changed.is_none()
+            || entry.tag.as_deref().is_some_and(|known| known == tag)
+        {
+            continue;
+        }
+        if entry.tag.is_none() {
+            match ctx.jellyfin().image(title.id, ImageType::Primary).await {
+                Ok(Some(image)) => {
+                    entry.tag = Some(tag.to_owned());
+                    entry.content = Some(Content::of(&image.bytes));
+                    noticed = true;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(item = %title.id, error = %describe(&error), "cannot read the poster back");
+                }
+            }
+            continue;
+        }
+        let detail = match entry.content {
+            None => {
+                "the poster changed and vetrina has no record to compare it with, so it is no longer rotated"
+            }
+            Some(record) => match ctx.jellyfin().image(title.id, ImageType::Primary).await {
+                Ok(Some(image)) if Content::of(&image.bytes) == record => {
+                    debug!(item = %title.id, "the poster tag changed but the poster did not");
+                    entry.tag = Some(tag.to_owned());
+                    noticed = true;
+                    continue;
+                }
+                Ok(Some(_)) => "changed outside vetrina, no longer rotated",
+                Ok(None) => continue,
+                Err(error) => {
+                    report.error(format_args!(
+                        "{}: cannot check whether the poster was changed by hand: {}",
+                        title.label,
+                        describe(&error)
+                    ));
+                    continue;
+                }
+            },
+        };
+        entry.kept = Some(now);
+        noticed = true;
+        report.change(
+            Change::new("keep", title.label.clone())
+                .item(title.id)
+                .detail(detail),
+        );
+    }
+    noticed
+}
+
 fn plan(
     titles: &[Title],
-    rotation: &mut Rotation,
+    rotation: &Rotation,
     calendar: &Calendar,
-    now: Timestamp,
     cooldown_days: u32,
     report: &mut Report,
-) -> (Vec<usize>, Vec<ItemId>, bool) {
+) -> Vec<usize> {
     let mut due: Vec<(Option<Timestamp>, u64, usize)> = Vec::new();
-    let mut kept = Vec::new();
-    let mut noticed = false;
     for (index, title) in titles.iter().enumerate() {
         let Some(tag) = title.tag.as_deref().filter(|_| !title.held) else {
             report.skip();
             continue;
         };
-        let Some(entry) = rotation.items.get_mut(&title.id) else {
+        let Some(entry) = rotation.items.get(&title.id) else {
             due.push((None, spread(title.id), index));
             continue;
         };
-        if entry.kept.is_some() {
+        if entry.kept.is_some() || (entry.changed.is_some() && entry.tag.as_deref() != Some(tag)) {
             report.skip();
             continue;
-        }
-        if entry.tag.as_deref().is_some_and(|known| known != tag) {
-            entry.tag = Some(tag.to_owned());
-            entry.kept = Some(now);
-            kept.push(title.id);
-            report.change(
-                Change::new("keep", title.label.clone())
-                    .item(title.id)
-                    .detail("changed outside vetrina, no longer rotated"),
-            );
-            continue;
-        }
-        if entry.tag.is_none() {
-            entry.tag = Some(tag.to_owned());
-            noticed = true;
         }
         let last = entry.last_try();
         if last.is_none_or(|last| calendar.days_since(last) >= i64::from(cooldown_days)) {
@@ -276,20 +320,11 @@ fn plan(
         }
     }
     due.sort_unstable();
-    noticed |= !kept.is_empty();
-    (
-        due.into_iter().map(|(.., index)| index).collect(),
-        kept,
-        noticed,
-    )
+    due.into_iter().map(|(.., index)| index).collect()
 }
 
 fn spread(id: ItemId) -> u64 {
-    id.to_string()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        })
+    store::fnv(id.to_string().as_bytes())
 }
 
 fn saved(store: &Store<'_>, rotation: &Rotation, report: &mut Report) -> bool {
@@ -309,7 +344,7 @@ async fn apply(
     store: &Store<'_>,
     title: &Title,
     poster: &Poster,
-) -> Result<Option<String>, Failure> {
+) -> Result<(Option<String>, Option<Content>), Failure> {
     let jellyfin = ctx.jellyfin();
     keep_original(ctx, store, title)
         .await
@@ -322,15 +357,23 @@ async fn apply(
             sent: true,
         })?;
     if ctx.dry_run() {
-        return Ok(None);
+        return Ok((None, None));
     }
-    match jellyfin.item(title.id).await {
-        Ok(item) => Ok(item.and_then(|item| item.image_tags.get(&ImageType::Primary).cloned())),
+    let tag = match jellyfin.item(title.id).await {
+        Ok(item) => item.and_then(|item| item.image_tags.get(&ImageType::Primary).cloned()),
         Err(error) => {
             warn!(item = %title.id, error = %describe(&error), "cannot read the new poster tag");
-            Ok(None)
+            None
         }
-    }
+    };
+    let content = match jellyfin.image(title.id, ImageType::Primary).await {
+        Ok(image) => image.map(|image| Content::of(&image.bytes)),
+        Err(error) => {
+            warn!(item = %title.id, error = %describe(&error), "cannot read the new poster back");
+            None
+        }
+    };
+    Ok((tag, content))
 }
 
 async fn keep_original(ctx: &Context, store: &Store<'_>, title: &Title) -> anyhow::Result<()> {
@@ -492,10 +535,34 @@ async fn restore(ctx: &Context) -> anyhow::Result<Report> {
         };
         let label = item.label();
         let tag = item.image_tag(ImageType::Primary);
-        let by_hand = rotation.items.get(&id).is_some_and(|entry| {
-            entry.kept.is_some() || entry.tag.as_deref().is_some_and(|known| Some(known) != tag)
-        });
-        if by_hand {
+        let untouched = match rotation.items.get(&id) {
+            Some(Entry {
+                changed: Some(_),
+                tag: Some(known),
+                content,
+                ..
+            }) if tag.is_some_and(|tag| tag != known) => match content {
+                None => Err("the poster changed since vetrina set it and vetrina has no record to compare it with".to_owned()),
+                Some(record) => match ctx.jellyfin().image(id, ImageType::Primary).await {
+                    Ok(image) => Ok(image.is_none_or(|image| Content::of(&image.bytes) == *record)),
+                    Err(error) => Err(format!(
+                        "cannot check whether the poster was changed by hand: {}",
+                        describe(&error)
+                    )),
+                },
+            },
+            _ => Ok(true),
+        };
+        let untouched = match untouched {
+            Ok(untouched) => untouched,
+            Err(reason) => {
+                report.error(format_args!(
+                    "{label}: {reason}, so it is left as it is and its saved original is kept"
+                ));
+                continue;
+            }
+        };
+        if !untouched {
             report.change(
                 Change::new("keep", label)
                     .item(id)
