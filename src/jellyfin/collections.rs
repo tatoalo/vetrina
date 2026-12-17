@@ -1,0 +1,215 @@
+use std::time::Duration;
+
+use tracing::{info, warn};
+
+use super::types::{CreatedCollection, QueryResult};
+use super::{Client, Error, ItemSummary, Mutation, Query, Refusal, decode};
+use crate::http::Retry;
+use crate::model::{CollectionId, ItemId, ItemKind};
+
+const MEMBER_BATCH: usize = 100;
+const DELETE_ATTEMPTS: u32 = 3;
+const DELETE_SETTLE: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collection {
+    pub id: CollectionId,
+    pub name: String,
+    pub owned: bool,
+}
+
+impl Client {
+    pub async fn collections(&self) -> Result<Vec<Collection>, Error> {
+        let query = Query::new()
+            .with("includeItemTypes", ItemKind::BoxSet)
+            .with("recursive", true)
+            .with("sortBy", "SortName");
+        let boxsets = self.all_summaries(query).await?;
+        Ok(boxsets
+            .into_iter()
+            .filter(|summary| summary.kind == ItemKind::BoxSet)
+            .map(|summary| {
+                let id = CollectionId::new(summary.id);
+                Collection {
+                    id,
+                    name: summary.name,
+                    owned: self.owns(id),
+                }
+            })
+            .collect())
+    }
+
+    pub async fn collection_members(&self, id: CollectionId) -> Result<Vec<ItemSummary>, Error> {
+        if self.is_dry_run() && id.is_placeholder() {
+            return Ok(Vec::new());
+        }
+        let user = self.user().await?;
+        self.all_summaries(Query::new().with("parentId", id).with("userId", user))
+            .await
+    }
+
+    pub async fn create_collection(
+        &self,
+        name: &str,
+        members: &[ItemId],
+    ) -> Result<CollectionId, Error> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::Unsupported("collection names must not be empty"));
+        }
+        if self
+            .collections()
+            .await?
+            .iter()
+            .any(|existing| existing.name.trim().eq_ignore_ascii_case(name))
+        {
+            return Err(Refusal::NameTaken {
+                name: name.to_owned(),
+            }
+            .into());
+        }
+        self.ensure_writable(members).await?;
+        let (first, rest) = members.split_at(members.len().min(MEMBER_BATCH));
+        let query = Query::new().with("name", name).list("ids", first);
+        let created = self
+            .mutate(
+                format!(
+                    "create the collection \"{name}\" with {} items",
+                    members.len()
+                ),
+                Mutation::post("/Collections", query).retry(Retry::UnlessSent),
+            )
+            .await?;
+        let id = match created {
+            Some(fetched) => {
+                let created: CreatedCollection = decode("/Collections", &fetched.body)?;
+                self.inner.owned.insert(created.id)?;
+                CollectionId::new(created.id)
+            }
+            None => CollectionId::new(self.next_placeholder()),
+        };
+        self.add_members(id, rest).await?;
+        Ok(id)
+    }
+
+    pub async fn add_to_collection(
+        &self,
+        id: CollectionId,
+        members: &[ItemId],
+    ) -> Result<(), Error> {
+        self.ensure_writable(members).await?;
+        self.add_members(id, members).await
+    }
+
+    pub async fn remove_from_collection(
+        &self,
+        id: CollectionId,
+        members: &[ItemId],
+    ) -> Result<(), Error> {
+        for batch in members.chunks(MEMBER_BATCH) {
+            self.mutate(
+                format!("remove {} items from the collection {id}", batch.len()),
+                Mutation::delete(
+                    format!("/Collections/{id}/Items"),
+                    Query::new().list("ids", batch),
+                ),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn delete_collection(&self, id: CollectionId) -> Result<(), Error> {
+        let item_id = id.item_id();
+        if self.is_dry_run() && item_id.is_placeholder() {
+            info!(dry_run = true, "would delete the collection {id}");
+            return Ok(());
+        }
+        let Some(item) = self.item(item_id).await? else {
+            info!("the collection {id} is already gone");
+            if !self.is_dry_run() {
+                self.inner.owned.remove(item_id)?;
+            }
+            return Ok(());
+        };
+        if item.kind != ItemKind::BoxSet {
+            return Err(Refusal::NotACollection {
+                id: item_id,
+                kind: item.kind,
+            }
+            .into());
+        }
+        if !self.owns(id) {
+            return Err(Refusal::NotOwned {
+                id: item_id,
+                name: item.name,
+            }
+            .into());
+        }
+        for attempt in 0..DELETE_ATTEMPTS {
+            let deleted = self
+                .mutate(
+                    format!("delete the collection \"{}\" ({id})", item.name),
+                    Mutation::delete(format!("/Items/{item_id}"), Query::new()),
+                )
+                .await?;
+            if deleted.is_none() {
+                return Ok(());
+            }
+            tokio::time::sleep(DELETE_SETTLE * (attempt + 1)).await;
+            match self.item(item_id).await? {
+                None => {
+                    self.inner.owned.remove(item_id)?;
+                    return Ok(());
+                }
+                Some(again) if again.kind == ItemKind::BoxSet => {
+                    warn!("the collection {id} came back after a delete; deleting it again");
+                }
+                Some(again) => {
+                    return Err(Refusal::NotACollection {
+                        id: item_id,
+                        kind: again.kind,
+                    }
+                    .into());
+                }
+            }
+        }
+        Err(Error::Unsupported(
+            "Jellyfin kept the collection after repeated deletes",
+        ))
+    }
+
+    async fn add_members(&self, id: CollectionId, members: &[ItemId]) -> Result<(), Error> {
+        for batch in members.chunks(MEMBER_BATCH) {
+            self.mutate(
+                format!("add {} items to the collection {id}", batch.len()),
+                Mutation::post(
+                    format!("/Collections/{id}/Items"),
+                    Query::new().list("ids", batch),
+                ),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn all_summaries(&self, query: Query) -> Result<Vec<ItemSummary>, Error> {
+        let limit = self.page_size();
+        let mut summaries = Vec::new();
+        loop {
+            let page = query
+                .clone()
+                .with("startIndex", summaries.len())
+                .with("limit", limit)
+                .with("enableTotalRecordCount", false)
+                .with("enableImages", false)
+                .with("enableUserData", false);
+            let result: QueryResult<ItemSummary> = self.get_json("/Items", page).await?;
+            let received = result.items.len();
+            summaries.extend(result.items);
+            if u32::try_from(received).unwrap_or(u32::MAX) < limit {
+                return Ok(summaries);
+            }
+        }
+    }
+}

@@ -1,8 +1,19 @@
 #![forbid(unsafe_code)]
 
+pub mod app;
+pub mod cli;
+pub mod config;
+pub mod curator;
+pub mod http;
+pub mod jellyfin;
+pub mod job;
+mod logging;
 pub mod model;
+pub mod posters;
 pub mod report;
 pub mod schedule;
+pub mod scheduler;
+pub mod seasons;
 pub mod secret;
 pub mod state;
 pub mod verdicts;
