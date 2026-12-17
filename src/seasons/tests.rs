@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
@@ -72,10 +73,14 @@ async fn a_failing_list_leaves_the_collection_untouched() {
 #[tokio::test]
 async fn lists_follow_the_cursor_and_are_cached() {
     let jellyfin = MockServer::start(fake_jellyfin()).await;
-    let mdblist = MockServer::start(|request| {
+    let served = AtomicUsize::new(0);
+    let mdblist = MockServer::start(move |request| {
         assert_eq!(request.path, "/lists/someone/xmas/items");
         assert_eq!(request.param("limit").as_deref(), Some("1000"));
         assert_eq!(request.param("apikey").as_deref(), Some("sekrit-key"));
+        if served.fetch_add(1, Ordering::Relaxed) >= 2 {
+            return Reply::json(json!({ "movies": [], "shows": [] }));
+        }
         match request.param("cursor").as_deref() {
             None => Reply::json(json!({
                 "movies": [{ "id": 771, "imdb_id": "tt0099785" }, { "id": 5, "imdb_id": null }],
@@ -97,8 +102,8 @@ async fn lists_follow_the_cursor_and_are_cached() {
     let wanted = [&list].into_iter().collect();
     let mut report = ctx.report();
 
-    for _ in 0..2 {
-        let lists = mdblist::lists(&ctx, mdblist.url(), &wanted, &wanted, 24, &mut report)
+    for max_age in [24, 24, 0] {
+        let lists = mdblist::lists(&ctx, mdblist.url(), &wanted, &wanted, max_age, &mut report)
             .await
             .expect("lists");
         let fetched = &lists[&list];
@@ -115,6 +120,7 @@ async fn lists_follow_the_cursor_and_are_cached() {
             [111625]
         );
     }
-    assert!(report.is_ok(), "{report}");
-    assert_eq!(mdblist.requests().len(), 2);
+    assert_eq!(report.errors.len(), 1, "{report}");
+    assert!(report.errors[0].contains("without any titles"), "{report}");
+    assert_eq!(mdblist.requests().len(), 3);
 }

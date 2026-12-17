@@ -147,6 +147,10 @@ impl List {
             })
     }
 
+    fn is_empty(&self) -> bool {
+        self.imdb.is_empty() && self.tmdb_movies.is_empty() && self.tmdb_shows.is_empty()
+    }
+
     fn absorb(&mut self, movies: Option<Vec<Entry>>, shows: Option<Vec<Entry>>) -> usize {
         let mut count = 0;
         for (entries, tmdb) in [
@@ -267,6 +271,9 @@ async fn pages(
         };
         match next {
             Some(next) => cursor = Some(next),
+            None if fetched.is_empty() => {
+                return Err("the list came back without any titles".into());
+            }
             None => return Ok((fetched, items)),
         }
     }
