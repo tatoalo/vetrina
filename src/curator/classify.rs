@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
+use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -52,13 +53,17 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
         info!("no seasons are configured; nothing to classify");
         return Ok(report);
     }
+    let mut cache: Cache = ctx
+        .state()
+        .load_opt(STATE_FILE)
+        .map_err(|error| anyhow!("{error}; delete it to start the classification over"))?
+        .unwrap_or_default();
+    let previous = Verdicts::load(ctx.state()).map_err(|error| {
+        anyhow!("{error}; delete it and the next run rebuilds it from the classification cache")
+    })?;
     let Some(items) = catalogue::scan(ctx).await? else {
         return Ok(report);
     };
-    let mut cache: Cache = ctx.state().load(STATE_FILE).unwrap_or_else(|error| {
-        report.error(format_args!("{error}; starting with an empty cache"));
-        Cache::default()
-    });
     let base = fingerprint_base(llm.model(), seasons);
     let lines: Vec<String> = items
         .iter()
@@ -167,6 +172,13 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
                     confidence: *confidence,
                 });
             }
+        }
+    }
+    for (key, list) in previous.iter().flat_map(|previous| &previous.seasons) {
+        if let Some(target) = verdicts.seasons.get_mut(key) {
+            target.extend(list.iter().copied().filter(|verdict| {
+                present.contains(&verdict.item) && !cache.titles.contains_key(&verdict.item)
+            }));
         }
     }
     for list in verdicts.seasons.values_mut() {
