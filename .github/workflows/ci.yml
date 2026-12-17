@@ -28,6 +28,15 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          missing=""
+          command -v cc >/dev/null 2>&1 || missing="$missing gcc libc6-dev"
+          command -v zstd >/dev/null 2>&1 || missing="$missing zstd"
+          if [ -n "$missing" ]; then
+            sudo apt-get update -q
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends $missing
+          fi
       - name: Install Rust
         run: |
           if ! command -v rustup >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
