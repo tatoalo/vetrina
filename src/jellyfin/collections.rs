@@ -22,19 +22,24 @@ pub struct Collection {
 
 impl Client {
     pub async fn collections(&self) -> Result<Vec<Collection>, Error> {
-        Ok(self
-            .boxsets()
-            .await?
+        let listed = self.boxsets().await?;
+        if !self.is_dry_run() {
+            self.inner.owned.reconcile(&listed)?;
+        }
+        Ok(listed
             .into_iter()
             .map(|listed| Collection {
                 id: CollectionId::new(listed.id),
-                owned: self.inner.owned.matches(listed.id, listed.date_created),
+                owned: self
+                    .inner
+                    .owned
+                    .matches(listed.id, listed.date_created, self.scope()),
                 name: listed.name,
             })
             .collect())
     }
 
-    async fn boxsets(&self) -> Result<Vec<Listed>, Error> {
+    pub(super) async fn boxsets(&self) -> Result<Vec<Listed>, Error> {
         let query = Query::new()
             .with("includeItemTypes", ItemKind::BoxSet)
             .with("recursive", true)
@@ -64,6 +69,9 @@ impl Client {
             return Err(Error::Unsupported("collection names must not be empty"));
         }
         let existing = self.boxsets().await?;
+        if !self.is_dry_run() {
+            self.inner.owned.reconcile(&existing)?;
+        }
         let folder = folder_key(name);
         if existing.iter().any(|listed| {
             listed.name.trim().eq_ignore_ascii_case(name)
@@ -75,6 +83,9 @@ impl Client {
             .into());
         }
         self.ensure_writable(members).await?;
+        if !self.is_dry_run() {
+            self.inner.owned.begin(&folder, self.scope())?;
+        }
         let (first, rest) = members.split_at(members.len().min(MEMBER_BATCH));
         let query = Query::new().with("name", name).list("ids", first);
         let created = self
@@ -90,6 +101,7 @@ impl Client {
             Some(fetched) => {
                 let created: CreatedCollection = decode("/Collections", &fetched.body)?;
                 if existing.iter().any(|listed| listed.id == created.id) {
+                    self.inner.owned.abandon(&folder, self.scope())?;
                     error!(
                         id = %created.id,
                         name,
@@ -107,7 +119,9 @@ impl Client {
                     .ok_or(Error::Unsupported(
                         "Jellyfin did not report when the new collection was created",
                     ))?;
-                self.inner.owned.insert(created.id, at)?;
+                self.inner
+                    .owned
+                    .commit(&folder, self.scope(), created.id, at)?;
                 CollectionId::new(created.id)
             }
             None => CollectionId::new(self.next_placeholder()),
@@ -265,7 +279,7 @@ fn folder_key(name: &str) -> String {
         .to_lowercase()
 }
 
-fn folder_of_path(path: &str) -> String {
+pub(super) fn folder_of_path(path: &str) -> String {
     let folder = path
         .trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])

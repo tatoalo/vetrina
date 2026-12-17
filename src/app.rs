@@ -34,11 +34,6 @@ impl App {
         })
     }
 
-    pub fn with_http(mut self, http: Http) -> Self {
-        self.http = http;
-        self
-    }
-
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -73,7 +68,8 @@ impl App {
     ) -> Result<Context, jellyfin::Error> {
         let dry_run = dry_run || self.config.dry_run;
         let mode = if dry_run { Mode::DryRun } else { Mode::Live };
-        let jellyfin = self.connect(mode).await?;
+        let module = job.split('.').next().unwrap_or(job);
+        let jellyfin = self.connect(mode).await?.scoped(module);
         Ok(Context {
             job,
             dry_run,
