@@ -24,6 +24,8 @@ pub const SERIES_A: &str = "20000000000000000000000000000004";
 pub const VIDEO: &str = "30000000000000000000000000000001";
 pub const USER_BOXSET: &str = "40000000000000000000000000000001";
 pub const NEW_BOXSET: &str = "40000000000000000000000000000002";
+pub const PRIVATE: &str = "10000000000000000000000000000004";
+pub const NESTED: &str = "30000000000000000000000000000002";
 
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -191,6 +193,10 @@ fn catalog() -> Vec<(&'static str, Value)> {
         (MOVIES, item(MOVIE_A, "Alpha", "Movie", "/media/movies")),
         (MOVIES, item(MOVIE_B, "Bravo", "Movie", "/media/movies")),
         (MOVIES, item(MOVIE_C, "Charlie", "Movie", "/media/movies")),
+        (
+            MOVIES,
+            item(NESTED, "Hidden", "Movie", "/media/movies/private"),
+        ),
         (SHOWS, item(SERIES_A, "Delta", "Series", "/media/shows")),
         (YOUTUBE, item(VIDEO, "Clip", "Movie", "/media/youtube")),
         (
@@ -247,6 +253,7 @@ fn respond(request: &Request, fake: &Mutex<Fake>) -> Reply {
             { "Name": "Movies", "ItemId": MOVIES, "CollectionType": "movies", "Locations": ["/media/movies"] },
             { "Name": "Shows", "ItemId": SHOWS, "CollectionType": "tvshows", "Locations": ["/media/shows"] },
             { "Name": "YouTube", "ItemId": YOUTUBE, "CollectionType": "movies", "Locations": ["/media/youtube"] },
+            { "Name": "Private", "ItemId": PRIVATE, "CollectionType": "movies", "Locations": ["/media/movies/private"] },
         ])),
         ("GET", ["Environment", "DirectoryContents"]) => Reply::json(json!([])),
         ("GET", ["Items", _, "Images"]) => Reply::json(json!([

@@ -73,6 +73,7 @@ pub struct Library {
     id: ItemId,
     name: Arc<str>,
     collection_type: Option<String>,
+    nested: bool,
 }
 
 impl Library {
@@ -556,6 +557,7 @@ fn resolve_libraries(
                 id,
                 name: Arc::from(name.as_str()),
                 collection_type: folder.collection_type.clone(),
+                nested: false,
             }),
             None => missing.push(name.clone()),
         }
@@ -563,7 +565,7 @@ fn resolve_libraries(
     if !missing.is_empty() {
         return Err(Error::MissingLibraries(missing));
     }
-    let locations = folders
+    let locations: Vec<Location> = folders
         .iter()
         .flat_map(|folder| {
             let library = libraries.iter().position(|lib| *lib.name == folder.name);
@@ -573,6 +575,16 @@ fn resolve_libraries(
             })
         })
         .collect();
+    for (index, library) in libraries.iter_mut().enumerate() {
+        library.nested = locations
+            .iter()
+            .filter(|own| own.library == Some(index))
+            .any(|own| {
+                locations
+                    .iter()
+                    .any(|other| other.library != Some(index) && within(&other.root, &own.root))
+            });
+    }
     Ok((libraries, locations))
 }
 

@@ -58,7 +58,10 @@ impl Client {
     ) -> Result<Page<LibraryItem>, Error> {
         let limit = self.page_size();
         let query = library_query(library, kinds)?
-            .list("fields", fields)
+            .list(
+                "fields",
+                fields.iter().map(|field| field.api_name()).chain(["Path"]),
+            )
             .with("sortBy", "SortName")
             .with("sortOrder", "Ascending")
             .with("startIndex", start)
@@ -70,13 +73,30 @@ impl Client {
         let items = result
             .items
             .into_iter()
-            .filter(|item| kinds.contains(&item.kind))
+            .filter(|item| {
+                kinds.contains(&item.kind)
+                    && self
+                        .library_of_item(item)
+                        .is_some_and(|found| found.id == library.id)
+            })
             .map(|item| item.into_library_item(library.shared_name()))
             .collect();
         Ok(Page { items, next_start })
     }
 
     pub async fn count(&self, library: &Library, kinds: &[ItemKind]) -> Result<u32, Error> {
+        if library.nested {
+            let mut total = 0u32;
+            let mut start = 0;
+            loop {
+                let page = self.items_page(library, kinds, &[], start).await?;
+                total = total.saturating_add(u32::try_from(page.items.len()).unwrap_or(u32::MAX));
+                match page.next_start {
+                    Some(next) => start = next,
+                    None => return Ok(total),
+                }
+            }
+        }
         let query = library_query(library, kinds)?
             .with("limit", 0)
             .with("enableTotalRecordCount", true)

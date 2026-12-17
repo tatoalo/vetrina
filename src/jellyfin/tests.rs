@@ -198,6 +198,14 @@ async fn scan_never_leaves_the_allow_list() {
             .all(|request| request.param("parentId").as_deref() != Some(YOUTUBE))
     );
 
+    let movies = jellyfin.library("Movies").expect("movies");
+    assert_eq!(
+        jellyfin
+            .count(movies, &[ItemKind::Movie])
+            .await
+            .expect("count"),
+        3
+    );
     let named = jellyfin
         .scan(&[ItemKind::Movie])
         .library("YouTube")
