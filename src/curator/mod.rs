@@ -41,12 +41,21 @@ pub struct Config {
 }
 
 const MAX_HEADERS: usize = 16;
-const RESERVED_HEADERS: [&str; 5] = [
+const RESERVED_HEADERS: [&str; 14] = [
     "authorization",
     "content-type",
     "user-agent",
     "content-length",
     "host",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "keep-alive",
+    "expect",
+    "trailer",
+    "proxy-authorization",
+    "proxy-connection",
 ];
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -75,7 +84,7 @@ impl TryFrom<BTreeMap<String, String>> for Headers {
                 .map_err(|_| format!("`curator.headers.{name}` is not a valid HTTP header name"))?;
             if RESERVED_HEADERS.contains(&parsed.as_str()) {
                 return Err(format!(
-                    "`curator.headers.{name}` is not allowed: vetrina sets this header itself"
+                    "`curator.headers.{name}` is not allowed: vetrina and its HTTP client manage this header"
                 ));
             }
             let value = HeaderValue::from_str(&value).map_err(|_| {

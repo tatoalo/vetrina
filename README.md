@@ -70,7 +70,7 @@ The config file is TOML, read from `--config`, else `$VETRINA_CONFIG`, else `/co
 | `curator.shelf_prefix` | `""` | prepended to every shelf's collection name (at most 40 characters) |
 | `curator.shelf_language` | `English` | language of the shelf names |
 | `curator.shelf_catalogue_limit` | `600` | above this many titles, a sample that changes weekly is sent instead of the whole catalogue (up to 5000) |
-| `curator.headers` | empty | table of extra HTTP headers sent with every model request, name to value (at most 16; `authorization`, `content-type`, `content-length`, `host` and `user-agent` are refused) |
+| `curator.headers` | empty | table of extra HTTP headers sent with every model request, name to value (at most 16; refused are the headers vetrina sets itself, `authorization`, `content-type`, `content-length`, `host` and `user-agent`, and the connection, transfer and proxy headers such as `connection`, `transfer-encoding`, `te`, `upgrade` or `proxy-authorization`) |
 
 ### Posters
 
