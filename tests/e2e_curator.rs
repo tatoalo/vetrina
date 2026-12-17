@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,7 +10,7 @@ use vetrina::app::App;
 use vetrina::config::Config;
 use vetrina::jellyfin::{Client, Collection, Mode};
 use vetrina::job::Cancel;
-use vetrina::model::{CollectionId, ItemId, ItemKind, LibraryItem, SeasonKey};
+use vetrina::model::{ItemId, ItemKind, LibraryItem, SeasonKey};
 use vetrina::report::Report;
 use vetrina::secret::{Secret, Secrets};
 use vetrina::state::StateStore;
@@ -208,28 +208,9 @@ async fn run(app: &App, job: &str, dry_run: bool) -> Report {
 async fn titles(client: &Client) -> Vec<LibraryItem> {
     let mut scan = client.scan(&[ItemKind::Movie, ItemKind::Series]);
     let mut items = Vec::new();
-    let mut grouped = Vec::new();
     while let Some(item) = scan.next().await.expect("scan") {
-        if item.kind == ItemKind::BoxSet {
-            let members = client
-                .collection_members(CollectionId::new(item.id))
-                .await
-                .expect("collection members");
-            grouped.extend(members.into_iter().map(|member| member.id));
-        } else {
-            items.push(item);
-        }
+        items.push(item);
     }
-    items.extend(
-        client
-            .library_items(&grouped)
-            .await
-            .expect("grouped titles"),
-    );
-    let mut seen = HashSet::new();
-    items.retain(|item| {
-        matches!(item.kind, ItemKind::Movie | ItemKind::Series) && seen.insert(item.id)
-    });
     items
 }
 

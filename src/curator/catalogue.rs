@@ -1,10 +1,8 @@
-use std::collections::{BTreeSet, HashSet};
-
-use tracing::debug;
+use std::collections::HashSet;
 
 use crate::jellyfin::ItemField;
 use crate::job::Context;
-use crate::model::{CollectionId, ItemKind, LibraryItem};
+use crate::model::{ItemKind, LibraryItem};
 
 pub(super) const COLUMNS: &str = "index | title | original title | year | kind | genres | overview";
 
@@ -15,48 +13,17 @@ const FIELDS: &[ItemField] = &[
 ];
 
 pub(super) async fn scan(ctx: &Context) -> anyhow::Result<Option<Vec<LibraryItem>>> {
-    let jellyfin = ctx.jellyfin();
-    let mut scan = jellyfin
+    let mut scan = ctx
+        .jellyfin()
         .scan(&[ItemKind::Movie, ItemKind::Series])
         .fields(FIELDS);
     let mut seen = HashSet::new();
-    let mut groups = BTreeSet::new();
     let mut items = Vec::new();
     while let Some(page) = scan.next_page().await? {
         if ctx.cancelled() {
             return Ok(None);
         }
-        for item in page {
-            match item.kind {
-                ItemKind::Movie | ItemKind::Series if seen.insert(item.id) => items.push(item),
-                ItemKind::BoxSet => {
-                    groups.insert(CollectionId::new(item.id));
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut grouped = Vec::new();
-    for group in groups {
-        if ctx.cancelled() {
-            return Ok(None);
-        }
-        grouped.extend(
-            jellyfin
-                .collection_members(group)
-                .await?
-                .into_iter()
-                .filter(|member| matches!(member.kind, ItemKind::Movie | ItemKind::Series))
-                .filter(|member| seen.insert(member.id))
-                .map(|member| member.id),
-        );
-    }
-    if !grouped.is_empty() {
-        debug!(
-            titles = grouped.len(),
-            "Jellyfin grouped titles into collections; listing them one by one"
-        );
-        items.extend(jellyfin.library_items(&grouped).await?);
+        items.extend(page.into_iter().filter(|item| seen.insert(item.id)));
     }
     Ok(Some(items))
 }
