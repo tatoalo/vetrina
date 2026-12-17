@@ -106,7 +106,15 @@ impl App {
             },
             Err(error) => {
                 let mut report = Report::new(name, dry_run);
-                report.error(format_args!("cannot reach Jellyfin: {}", describe(&error)));
+                match error {
+                    jellyfin::Error::State(error) => report.error(format_args!(
+                        "cannot read vetrina's state: {}",
+                        describe(&error)
+                    )),
+                    error => {
+                        report.error(format_args!("cannot reach Jellyfin: {}", describe(&error)))
+                    }
+                }
                 report
             }
         };
