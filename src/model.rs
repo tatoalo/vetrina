@@ -253,7 +253,9 @@ impl LibraryItem {
             (ItemKind::Season | ItemKind::Episode, Some(series), _) => {
                 format!("{series} / {}", self.name)
             }
-            (_, _, Some(year)) => format!("{} ({year})", self.name),
+            (_, _, Some(year)) if !self.name.trim_end().ends_with(&format!("({year})")) => {
+                format!("{} ({year})", self.name)
+            }
             _ => self.name.clone(),
         }
     }
