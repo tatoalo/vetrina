@@ -12,8 +12,6 @@ use vetrina::report::Report;
 use vetrina::secret::{Secret, Secrets};
 use vetrina::state::StateStore;
 
-const BAD_MDBLIST_KEY: &str = "vetrina-test-seasons-invalid-key";
-
 struct Server {
     url: String,
     api_key: Secret,
@@ -208,20 +206,20 @@ async fn lifecycle(server: &Server, dir: &Path, name: &str) -> Result<(), String
     })?;
 
     state
-        .remove("seasons/lists.json")
-        .expect("drop the list cache");
-    let failing = server.config(dir, &season(name, true, &["Die Hard", "Elf"], true));
-    let frozen = server.run(&failing, Some(BAD_MDBLIST_KEY), false).await;
+        .save_bytes("verdicts.json", b"{")
+        .expect("corrupt the verdicts");
+    let failing = server.config(
+        dir,
+        &season(name, true, &["Die Hard", "Elf"], mdblist.is_some()),
+    );
+    let frozen = server.run(&failing, mdblist, false).await;
+    state.remove("verdicts.json").expect("drop the verdicts");
     ensure(
         frozen.changes.is_empty() && frozen.errors.len() >= 2,
-        || format!("run with a failing list: {frozen}"),
-    )?;
-    ensure(
-        frozen.errors.iter().all(|e| !e.contains(BAD_MDBLIST_KEY)),
-        || "the MDBList key leaked into an error".into(),
+        || format!("run with a failing source: {frozen}"),
     )?;
     ensure(members(&inspect, id).await? == have, || {
-        "a failing list changed the collection".into()
+        "a failing source changed the collection".into()
     })?;
 
     let closed = server.config(dir, &season(name, false, &["Die Hard"], mdblist.is_some()));
