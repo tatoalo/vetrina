@@ -30,6 +30,7 @@ jobs:
       - name: Pick the version
         id: version
         run: |
+          set -o pipefail
           base="v$(date -u +%Y.%m.%d)"
           taken=$(git ls-remote --tags origin "refs/tags/${base}*" | sed 's|.*refs/tags/||')
           tag="$base"
