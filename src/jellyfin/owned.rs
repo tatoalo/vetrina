@@ -4,17 +4,12 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use super::collections::folder_of_path;
-use super::types::Listed;
 use crate::model::ItemId;
 use crate::state::{StateError, write_atomic};
-
-const CLAIM_BEFORE: SignedDuration = SignedDuration::from_mins(2);
-const CLAIM_AFTER: SignedDuration = SignedDuration::from_mins(10);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct Owner {
@@ -26,12 +21,14 @@ struct Owner {
     path: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct Pending {
-    folder: String,
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub(super) struct Pending {
+    pub(super) folder: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    scope: Option<String>,
-    started: Timestamp,
+    pub(super) scope: Option<String>,
+    pub(super) started: Timestamp,
+    pub(super) until: Timestamp,
+    pub(super) members: Vec<ItemId>,
 }
 
 #[derive(Deserialize)]
@@ -134,12 +131,24 @@ impl Owned {
         !self.lock().pending.is_empty()
     }
 
-    pub(super) fn begin(&self, folder: &str, scope: Option<&str>) -> Result<(), StateError> {
+    pub(super) fn pending(&self) -> Vec<Pending> {
+        self.lock().pending.clone()
+    }
+
+    pub(super) fn begin(
+        &self,
+        folder: &str,
+        scope: Option<&str>,
+        members: &[ItemId],
+        until: Timestamp,
+    ) -> Result<(), StateError> {
         let mut registry = self.lock();
         registry.pending.push(Pending {
             folder: folder.to_owned(),
             scope: scope.map(str::to_owned),
             started: Timestamp::now(),
+            until,
+            members: members.to_vec(),
         });
         self.persist(&registry)
     }
@@ -182,43 +191,28 @@ impl Owned {
         Ok(())
     }
 
-    pub(super) fn reconcile(&self, listed: &[Listed]) -> Result<(), StateError> {
+    pub(super) fn resolve(
+        &self,
+        intent: &Pending,
+        claim: Option<(ItemId, Timestamp, String)>,
+    ) -> Result<(), StateError> {
         let mut registry = self.lock();
-        if registry.pending.is_empty() {
-            return Ok(());
-        }
-        let now = Timestamp::now();
-        let pending = std::mem::take(&mut registry.pending);
-        let before = pending.len();
-        for intent in pending {
-            let earliest = intent.started - CLAIM_BEFORE;
-            let latest = intent.started + CLAIM_AFTER;
-            let found = listed.iter().find_map(|listed| {
-                let created = listed.date_created?;
-                let path = listed.path.as_deref()?;
-                (folder_of_path(path) == intent.folder && created >= earliest && created <= latest)
-                    .then(|| (listed.id, created, path.to_owned()))
-            });
-            match found {
-                Some((id, created, path)) => {
-                    if let Entry::Vacant(slot) = registry.collections.entry(id) {
-                        info!(%id, folder = %intent.folder, "claiming a collection whose creation was interrupted");
-                        slot.insert(Owner {
-                            id,
-                            created,
-                            scope: intent.scope,
-                            path: Some(path),
-                        });
-                    }
+        registry.pending.retain(|pending| pending != intent);
+        match claim {
+            Some((id, created, path)) => {
+                if let Entry::Vacant(slot) = registry.collections.entry(id) {
+                    info!(%id, folder = %intent.folder, "claiming a collection whose creation was interrupted");
+                    slot.insert(Owner {
+                        id,
+                        created,
+                        scope: intent.scope.clone(),
+                        path: Some(path),
+                    });
                 }
-                None if now > latest => {
-                    info!(folder = %intent.folder, "an interrupted collection creation never reached Jellyfin");
-                }
-                None => registry.pending.push(intent),
             }
-        }
-        if registry.pending.len() == before {
-            return Ok(());
+            None => {
+                info!(folder = %intent.folder, "an interrupted collection creation left nothing to claim")
+            }
         }
         self.persist(&registry)
     }

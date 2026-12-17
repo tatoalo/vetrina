@@ -30,8 +30,7 @@ async fn delete_collection_refuses_anything_but_an_owned_boxset() {
     let server = MockServer::start({
         let lingering = Arc::clone(&lingering);
         move |request| {
-            if request.path == "/Environment/DirectoryContents"
-                && lingering.swap(false, Ordering::SeqCst)
+            if request.path == "/Environment/DirectoryContents" && lingering.load(Ordering::SeqCst)
             {
                 return Reply::json(serde_json::json!([
                     { "Name": "Ours [boxset]", "Path": "/config/data/collections/Ours [boxset]", "Type": "Directory" }
@@ -69,12 +68,17 @@ async fn delete_collection_refuses_anything_but_an_owned_boxset() {
         .await
         .expect("create");
     assert_eq!(created, CollectionId::new(id(NEW_BOXSET)));
+    for _ in 0..2 {
+        assert!(matches!(
+            jellyfin.delete_collection(created).await,
+            Err(Error::Lingering { .. })
+        ));
+    }
+    lingering.store(false, Ordering::SeqCst);
     jellyfin.delete_collection(created).await.expect("delete");
     assert_eq!(
         mutating(&server),
         [
-            "POST /Collections".to_owned(),
-            format!("DELETE /Items/{NEW_BOXSET}"),
             "POST /Collections".to_owned(),
             format!("DELETE /Items/{NEW_BOXSET}"),
         ]
@@ -126,6 +130,75 @@ async fn an_interrupted_create_is_owned_by_its_module_on_the_next_use() {
         Err(Error::Refused(Refusal::NameTaken { .. }))
     ));
     seasons.delete_collection(ours).await.expect("delete");
+}
+
+#[tokio::test]
+async fn an_interrupted_create_claims_only_what_it_could_have_made() {
+    const THEIRS: &str = "40000000000000000000000000000009";
+    for (status, name, member, later, claimed) in [
+        (500, "Christmas Movies", MOVIE_A, 0, true),
+        (500, "christmas movies", MOVIE_A, 0, false),
+        (500, "Christmas  Movies", MOVIE_A, 0, false),
+        (500, "Christmas Movies", MOVIE_B, 0, false),
+        (500, "Christmas Movies", MOVIE_A, 90, false),
+        (400, "Christmas Movies", MOVIE_A, 0, false),
+    ] {
+        let made = Arc::new(AtomicBool::new(false));
+        let fake = fake_jellyfin();
+        let server = MockServer::start({
+            let made = Arc::clone(&made);
+            let theirs = serde_json::json!({
+                "Id": THEIRS,
+                "Name": name,
+                "Type": "BoxSet",
+                "Path": format!("/config/data/collections/{name} [boxset]"),
+                "DateCreated": (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(later)).to_string(),
+            });
+            move |request| {
+                if request.method == "POST" && request.path == "/Collections" {
+                    return Reply::status(status);
+                }
+                let listing = request.param("includeItemTypes").as_deref() == Some("BoxSet")
+                    || request.param("ids").as_deref() == Some(THEIRS);
+                if made.load(Ordering::SeqCst) && listing {
+                    return Reply::json(
+                        serde_json::json!({ "Items": [theirs], "TotalRecordCount": 1 }),
+                    );
+                }
+                if request.param("parentId").as_deref() == Some(THEIRS) {
+                    return Reply::json(serde_json::json!({
+                        "Items": [{ "Id": member, "Name": "Member", "Type": "Movie" }],
+                        "TotalRecordCount": 1,
+                    }));
+                }
+                fake(request)
+            }
+        })
+        .await;
+        let state = TempDir::new();
+        let seasons = client(&server, &state, Mode::Live).await.scoped("seasons");
+        let failed = seasons
+            .create_collection("Christmas Movies", &[id(MOVIE_A)])
+            .await;
+        assert!(matches!(failed, Err(Error::Status { .. })), "{failed:?}");
+
+        made.store(true, Ordering::SeqCst);
+        let seasons = client(&server, &state, Mode::Live).await.scoped("seasons");
+        let listed = seasons.collections().await.expect("collections");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].owned, claimed,
+            "{status} {name:?} {member} +{later}s"
+        );
+        if !claimed {
+            assert!(matches!(
+                seasons
+                    .delete_collection(CollectionId::new(id(THEIRS)))
+                    .await,
+                Err(Error::Refused(Refusal::NotOwned { .. }))
+            ));
+        }
+    }
 }
 
 #[tokio::test]

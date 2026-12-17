@@ -50,6 +50,7 @@ pub struct Fetched {
 pub struct Http {
     client: reqwest::Client,
     policy: RetryPolicy,
+    timeout: Duration,
     secrets: Arc<[Secret]>,
 }
 
@@ -70,6 +71,7 @@ impl Http {
                 base_delay: Duration::from_millis(500),
                 max_delay: Duration::from_secs(10),
             },
+            timeout: Duration::from_secs(config.timeout_secs),
             secrets: Arc::new([]),
         })
     }
@@ -88,6 +90,13 @@ impl Http {
     pub fn with_policy(mut self, policy: RetryPolicy) -> Self {
         self.policy = policy;
         self
+    }
+
+    pub fn longest_exchange(&self) -> Duration {
+        let waits = self.policy.max_delay.max(MAX_RETRY_AFTER);
+        self.timeout
+            .saturating_mul(self.policy.retries.saturating_add(1))
+            .saturating_add(waits.saturating_mul(self.policy.retries))
     }
 
     pub fn client(&self) -> &reqwest::Client {
