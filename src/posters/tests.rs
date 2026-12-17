@@ -1,0 +1,556 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use jiff::{SignedDuration, Timestamp};
+use serde_json::{Value, json};
+
+use super::pool::{Pool, Rules};
+use super::store::{Content, Entry, Rotation, Store};
+use super::{Calendar, Title, likeness, plan, restore, rotate};
+use crate::config::{Config, HttpConfig};
+use crate::http::Http;
+use crate::jellyfin::{Image, Mode, RemoteImage};
+use crate::job::{Cancel, Context};
+use crate::model::ItemId;
+use crate::report::Report;
+use crate::schedule::Timezone;
+use crate::secret::Secrets;
+use crate::state::StateStore;
+use crate::testkit::{
+    MOVIE_A, MOVIE_B, MOVIE_C, MockServer, Reply, SERIES_A, SHOWS, TempDir, client, fake_jellyfin,
+};
+
+fn candidate(
+    url: &str,
+    language: Option<&str>,
+    size: (i32, i32),
+    score: (f64, i32),
+) -> RemoteImage {
+    RemoteImage {
+        url: url.into(),
+        provider: Some("TheMovieDb".into()),
+        thumbnail_url: None,
+        width: Some(size.0),
+        height: Some(size.1),
+        language: language.map(str::to_owned),
+        community_rating: Some(score.0),
+        vote_count: Some(score.1),
+    }
+}
+
+#[test]
+fn pools_rank_by_language_then_weighted_score_and_rotate_past_jellyfins_pick() {
+    let languages = ["en".to_owned(), String::new()];
+    let rules = Rules {
+        languages: &languages,
+        min_width: 600,
+        size: 6,
+    };
+    let mut no_width = candidate("no-width", Some("en"), (0, 1500), (9.0, 50));
+    no_width.width = None;
+    let candidates = vec![
+        candidate("pick", Some("en"), (2000, 3000), (8.0, 5)),
+        candidate("textless", Some(""), (2000, 3000), (9.0, 100)),
+        candidate("french", Some("fr"), (2000, 3000), (10.0, 900)),
+        candidate("liked", Some("en"), (1000, 1500), (5.25, 20)),
+        candidate("narrow", Some("en"), (500, 750), (9.0, 100)),
+        candidate("square", Some("en"), (2000, 2000), (9.0, 100)),
+        no_width,
+        candidate("tie-b", Some("EN-us"), (1000, 1500), (0.0, 0)),
+        candidate("popular", Some("en"), (2000, 3000), (4.2, 1000)),
+        candidate("tie-a", Some("en"), (1000, 1500), (0.0, 0)),
+        candidate("liked", Some("en"), (1000, 1500), (5.25, 20)),
+        candidate("unrated", None, (1000, 1500), (0.0, 0)),
+    ];
+    let pool = Pool::build(candidates, rules, Timestamp::UNIX_EPOCH);
+    let urls: Vec<&str> = pool.posters.iter().map(|p| p.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        ["liked", "popular", "pick", "tie-a", "tie-b", "textless"]
+    );
+    assert_eq!(pool.jellyfin_pick, Some(2));
+    assert_eq!(pool.next(None).map(|p| p.url.as_str()), Some("tie-a"));
+    assert_eq!(
+        pool.next(Some("textless")).map(|p| p.url.as_str()),
+        Some("liked")
+    );
+    assert_eq!(
+        pool.next(Some("gone")).map(|p| p.url.as_str()),
+        Some("liked")
+    );
+
+    let lonely = Pool::build(
+        vec![candidate("only", Some("en"), (1000, 1500), (1.0, 1))],
+        rules,
+        Timestamp::UNIX_EPOCH,
+    );
+    assert_eq!(lonely.next(None), None);
+}
+
+fn title(id: u32, tag: Option<&str>, held: bool) -> Title {
+    Title {
+        id: ItemId::parse(&format!("{id:032x}")).expect("id"),
+        label: format!("title {id}"),
+        tag: tag.map(str::to_owned),
+        blur: None,
+        held,
+    }
+}
+
+#[test]
+fn blur_hashes_tell_look_alike_posters_from_different_ones() {
+    let pairs = [
+        (
+            "d25ENr$*0#Nds;ofWqaf9uNH-UxGkCjZoKofI;f6oJWW",
+            "d25ENr$*0#Nds;ofWqaf9uNH-UxGkCjZoKofI;f6oJWW",
+            true,
+        ),
+        (
+            "dB8|V5IBM}~U^hw|My?Fadt7M|xZT1M{tQNJ57ozt6E2",
+            "dB8:;cIBM}~B^hxHM|?FjEt7M|xZT1M{tQNJ57ozt6E3",
+            true,
+        ),
+        (
+            "dF8qgS%N0L9G?cxZE3E1RhoHxtRitTf,aKsls%aeV[t7",
+            "dJ9*G,%O0K9aocs.W@M{9ZR*-oxYWBR-oc%NR3j@oead",
+            true,
+        ),
+        (
+            "dB8;riV@jZMx%zRQxZRjM|ofRjtQ9GofR+xu01bHofof",
+            "dTBgMJofM{WBIURjxuWBj[jtWBofxvofNGt700WBxufQ",
+            true,
+        ),
+        (
+            "dJGlk-WY1Q.TB@t8.8Nex^xvrpW:?Ht8t6xu4ms.tRRi",
+            "dQF6nf$I0LPXGKR;wgoh0:OYxurD^+xuM{R+w}ogb_OZ",
+            false,
+        ),
+        (
+            "d68pDX}?1IRk}Yn+J8of58I;$%xZACS|oxjG5S9^9vNa",
+            "dA9P[$bc0fi^Xnt8aJM{AH%LnOM{-:bINGRjWpof-UIp",
+            false,
+        ),
+        (
+            "dEBDA]?v~V?arVQ-DjD*oZ%LK6XT^hjFw^sms8aKw[oJ",
+            "d~KA{Ct7Mxs.~qoLRPoKx]aej[juWCWBt7oft7e:ofoL",
+            false,
+        ),
+        (
+            "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
+            "d25ENr$*0#Nds;ofWqaf9uNH-UxGkCjZoKofI;f6oJWW",
+            false,
+        ),
+        (
+            "d25ENr$*0#Nds;ofWqaf9uNH",
+            "d25ENr$*0#Nds;ofWqaf9uNH",
+            false,
+        ),
+    ];
+    for (current, new, alike) in pairs {
+        assert_eq!(likeness::alike(current, new), alike, "{current} / {new}");
+    }
+}
+
+#[test]
+fn plan_orders_never_changed_first_then_oldest_and_respects_outside_changes() {
+    let now: Timestamp = "2026-12-17T03:30:00Z".parse().expect("now");
+    let days_ago = |days: i64| now - SignedDuration::from_hours(24 * days);
+    let titles = [
+        title(1, Some("t1"), false),
+        title(2, Some("t2"), false),
+        title(3, Some("t3"), false),
+        title(4, Some("t4"), false),
+        title(5, Some("t5-new"), false),
+        title(6, Some("t6"), true),
+        title(7, None, false),
+        title(8, Some("t8"), false),
+        title(9, Some("t9"), false),
+        title(10, Some("t10"), false),
+        title(11, Some("t11"), false),
+    ];
+    let entry = |days: i64, tag: Option<&str>| Entry {
+        changed: Some(days_ago(days)),
+        tag: tag.map(str::to_owned),
+        url: Some("u".into()),
+        ..Entry::default()
+    };
+    let mut rotation = Rotation::default();
+    rotation.items.insert(titles[2].id, entry(10, Some("t3")));
+    rotation.items.insert(titles[3].id, entry(6, Some("t4")));
+    rotation.items.insert(titles[4].id, entry(30, Some("t5")));
+    rotation
+        .items
+        .insert(titles[5].id, entry(30, Some("other")));
+    rotation.items.insert(titles[7].id, entry(20, Some("t8")));
+    rotation.items.insert(titles[8].id, entry(7, None));
+    rotation.items.insert(
+        titles[9].id,
+        Entry {
+            failed: Some(days_ago(2)),
+            ..entry(30, Some("t10"))
+        },
+    );
+    rotation.items.insert(
+        titles[10].id,
+        Entry {
+            failed: Some(days_ago(9)),
+            ..Entry::default()
+        },
+    );
+    let calendar = Calendar {
+        today: now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+        tz: jiff::tz::TimeZone::UTC,
+    };
+    let mut report = Report::new("posters", false);
+
+    let due = plan(&titles, &rotation, &calendar, 7, &mut report);
+
+    let mut never = [0, 1];
+    never.sort_by_key(|&index| super::spread(titles[index].id));
+    assert_eq!(due[..2], never);
+    assert_eq!(due[2..], [7, 2, 10]);
+    assert_eq!(report.skipped, 4);
+    assert!(report.changes.is_empty());
+}
+
+fn context(
+    server: &MockServer,
+    dir: &TempDir,
+    jellyfin: crate::jellyfin::Client,
+    dry_run: bool,
+) -> Context {
+    let toml = format!(
+        "state_dir = {:?}\n[jellyfin]\nurl = {:?}\nlibraries = [\"Movies\", \"Shows\"]\n[posters]\nmax_per_run = 2\n",
+        dir.path(),
+        server.url()
+    );
+    Context {
+        job: "posters",
+        dry_run,
+        config: Arc::new(Config::from_toml(&toml, Path::new("test.toml")).expect("config")),
+        jellyfin,
+        state: StateStore::open(dir.path()).expect("state"),
+        http: Http::new(&HttpConfig::default()).expect("http"),
+        secrets: Arc::new(Secrets::default()),
+        now: Timezone::default().now(),
+        cancel: Cancel::default(),
+    }
+}
+
+fn original() -> Image {
+    Image {
+        content_type: "image/jpeg".into(),
+        bytes: Bytes::from_static(b"original"),
+    }
+}
+
+fn changed(url: &str, tag: &str) -> Entry {
+    Entry {
+        changed: Some("2026-01-01T00:00:00Z".parse().expect("timestamp")),
+        tag: Some(tag.into()),
+        url: Some(url.into()),
+        ..Entry::default()
+    }
+}
+
+fn days_ago(days: i64) -> Timestamp {
+    Timestamp::now() - SignedDuration::from_hours(24 * days)
+}
+
+#[tokio::test]
+async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped() {
+    let dir = TempDir::new();
+    let state_file = dir.path().join("posters/state.json");
+    let downloads = Arc::new(Mutex::new((0, None)));
+    let server_downloads = Arc::clone(&downloads);
+    let stop = Cancel::default();
+    let server_stop = stop.clone();
+    let fallback = fake_jellyfin();
+    let server = MockServer::start(move |request| {
+        let Ok(mut downloads) = server_downloads.lock() else {
+            return Reply::status(500);
+        };
+        let version: u32 = downloads.0;
+        let poster = |name: &str| {
+            json!({ "Url": format!("https://example.org/{name}.jpg"), "ProviderName": "TheMovieDb",
+                    "Width": 1000, "Height": 1500, "Language": "en", "CommunityRating": 5.0, "VoteCount": 10 })
+        };
+        if request.path.ends_with("/RemoteImages") {
+            return Reply::json(json!({ "Images": [poster("a"), poster("b"), poster("c")], "TotalRecordCount": 3 }));
+        }
+        if request.method == "GET" && request.path == format!("/Items/{SERIES_A}/Images/Primary") {
+            return Reply::json(json!({ "not": "an image", "version": version }));
+        }
+        if request.path.ends_with("/Images/Primary") {
+            return Reply::json(json!({ "not": "an image" }));
+        }
+        if request.path == "/Items"
+            && (request.param("parentId").as_deref() == Some(SHOWS)
+                || request.param("ids").is_some_and(|ids| ids.contains(SERIES_A)))
+        {
+            let tag = if version == 0 { "tag".to_owned() } else { format!("tag-{version}") };
+            let items: Vec<Value> = request
+                .param("startIndex")
+                .is_none_or(|start| start == "0")
+                .then(|| {
+                    json!({ "Id": SERIES_A, "Name": "Delta", "Type": "Series", "Path": "/media/shows/Delta",
+                            "DateCreated": "2026-12-17T11:05:10.0456011Z", "ImageTags": { "Primary": &tag },
+                            "ImageBlurHashes": { "Primary": { tag.clone(): "d25ENr$*0#Nds;ofWqaf9uNH-UxGkCjZoKofI;f6oJWW" } } })
+                })
+                .into_iter()
+                .collect();
+            return Reply::json(json!({ "Items": items, "TotalRecordCount": 0, "StartIndex": 0 }));
+        }
+        if request.path == format!("/Items/{SERIES_A}/RemoteImages/Download") {
+            downloads.1 = std::fs::read(&state_file).ok();
+            downloads.0 += 1;
+            server_stop.cancel();
+        }
+        fallback(request)
+    })
+    .await;
+    let state = StateStore::open(dir.path()).expect("state");
+    let store = Store::new(&state, true);
+    let series = ItemId::parse(SERIES_A).expect("id");
+    let gone = ItemId::parse("20000000000000000000000000000009").expect("id");
+    let long_gone = ItemId::parse("2000000000000000000000000000000a").expect("id");
+    let mut seeded = Rotation::default();
+    seeded.items.insert(
+        series,
+        Entry {
+            missing: Some(days_ago(5)),
+            content: Some(Content::of(
+                json!({ "not": "an image", "version": 0 })
+                    .to_string()
+                    .as_bytes(),
+            )),
+            ..changed("https://example.org/a.jpg", "before")
+        },
+    );
+    seeded
+        .items
+        .insert(gone, changed("https://example.org/b.jpg", "tag"));
+    seeded.items.insert(
+        long_gone,
+        Entry {
+            missing: Some(days_ago(31)),
+            ..Entry::default()
+        },
+    );
+    store.save_rotation(&seeded).expect("seed");
+    for id in [series, gone, long_gone] {
+        store.save_original(id, &original()).expect("seed original");
+    }
+
+    let live = context(
+        &server,
+        &dir,
+        client(&server, &dir, Mode::Live).await,
+        false,
+    );
+    let report = rotate(&live).await.expect("rotate");
+
+    let requests = server.requests();
+    assert!(
+        requests.iter().all(|request| request.method == "GET"),
+        "{report}"
+    );
+    let lookups = requests
+        .iter()
+        .filter(|r| r.path.ends_with("/RemoteImages"))
+        .count();
+    assert_eq!(lookups, 2);
+    assert_eq!(report.errors.len(), 2, "{report}");
+    assert!(
+        report
+            .errors
+            .iter()
+            .all(|error| error.contains("left alone"))
+    );
+    assert!(report.changes.is_empty(), "{report}");
+    assert_eq!(store.original_ids().expect("originals"), [series, gone]);
+    let saved = store.rotation().expect("rotation");
+    let entry = &saved.items[&series];
+    assert_eq!(
+        (entry.kept, entry.missing, entry.tag.as_deref()),
+        (None, None, Some("tag"))
+    );
+    assert!(saved.items[&gone].missing.is_some());
+    assert!(!saved.items.contains_key(&long_gone));
+    let failed: Vec<ItemId> = saved
+        .items
+        .iter()
+        .filter(|(_, entry)| entry.failed.is_some() && entry.tag.is_none())
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(failed.len(), 2);
+
+    let before = std::fs::read(dir.path().join("posters/state.json")).expect("state file");
+    let seen = server.requests().len();
+    let dry = context(
+        &server,
+        &dir,
+        client(&server, &dir, Mode::DryRun).await,
+        true,
+    );
+    let report = rotate(&dry).await.expect("dry rotate");
+    let rotated: Vec<(&str, Option<ItemId>)> = report
+        .changes
+        .iter()
+        .map(|change| (change.action, change.item))
+        .collect();
+    assert_eq!(rotated, [("rotate", Some(series))], "{report}");
+    assert_eq!(report.errors.len(), 1, "{report}");
+    let requests = server.requests().split_off(seen);
+    assert!(requests.iter().all(|request| request.method == "GET"));
+    let looked_up: Vec<&str> = requests
+        .iter()
+        .filter(|r| r.path.ends_with("/RemoteImages"))
+        .map(|r| r.path.as_str())
+        .collect();
+    assert_eq!(looked_up.len(), 2);
+    assert!(
+        failed
+            .iter()
+            .all(|id| { looked_up.iter().all(|path| !path.contains(&id.to_string())) })
+    );
+    let after = std::fs::read(dir.path().join("posters/state.json")).expect("state file");
+    assert_eq!(before, after);
+
+    let stoppable = Context {
+        cancel: stop,
+        ..context(
+            &server,
+            &dir,
+            client(&server, &dir, Mode::Live).await,
+            false,
+        )
+    };
+    let report = rotate(&stoppable).await.expect("rotate again");
+    assert_eq!(report.changes.len(), 1, "{report}");
+    assert_eq!(report.changes[0].item, Some(series));
+    assert_eq!(downloads.lock().expect("downloads").0, 1);
+    let crashed = downloads
+        .lock()
+        .expect("downloads")
+        .1
+        .take()
+        .expect("state at the download");
+    std::fs::write(dir.path().join("posters/state.json"), crashed).expect("crash");
+    let report = rotate(&live).await.expect("rotate after a crash");
+    assert!(
+        report
+            .changes
+            .iter()
+            .all(|change| change.action == "rotate"),
+        "{report}"
+    );
+    let report = restore(&live).await.expect("restore");
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|change| change.action == "restore" && change.item == Some(series)),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn restore_leaves_posters_changed_by_hand_and_survives_a_corrupt_state() {
+    let fallback = fake_jellyfin();
+    let server = MockServer::start(move |request| {
+        if request.method == "GET" && request.path == format!("/Items/{MOVIE_B}/Images/Primary") {
+            return Reply::json(json!("hand"));
+        }
+        if request.method == "GET" && request.path == format!("/Items/{MOVIE_C}/Images/Primary") {
+            return Reply::json(json!("vetrina"));
+        }
+        fallback(request)
+    })
+    .await;
+    let dir = TempDir::new();
+    let state = StateStore::open(dir.path()).expect("state");
+    let store = Store::new(&state, true);
+    let [rotated, by_hand, touched, unknown] =
+        [MOVIE_A, MOVIE_B, MOVIE_C, SERIES_A].map(|id| ItemId::parse(id).expect("id"));
+    let ours = Some(Content::of(json!("vetrina").to_string().as_bytes()));
+    let mut seeded = Rotation::default();
+    seeded.items.insert(rotated, changed("u", "tag"));
+    seeded.items.insert(
+        by_hand,
+        Entry {
+            content: ours,
+            ..changed("u", "ours")
+        },
+    );
+    seeded.items.insert(
+        touched,
+        Entry {
+            content: ours,
+            ..changed("u", "ours")
+        },
+    );
+    seeded.items.insert(
+        unknown,
+        Entry {
+            kept: Some(days_ago(1)),
+            ..changed("u", "ours")
+        },
+    );
+    store.save_rotation(&seeded).expect("seed");
+    for id in [rotated, by_hand, touched, unknown] {
+        store.save_original(id, &original()).expect("seed original");
+    }
+    let uploads = || -> Vec<String> {
+        server
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "POST")
+            .map(|request| request.path)
+            .collect()
+    };
+
+    let live = context(
+        &server,
+        &dir,
+        client(&server, &dir, Mode::Live).await,
+        false,
+    );
+    let report = restore(&live).await.expect("restore");
+    let actions: Vec<(&str, Option<ItemId>)> = report
+        .changes
+        .iter()
+        .map(|change| (change.action, change.item))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ("restore", Some(rotated)),
+            ("keep", Some(by_hand)),
+            ("restore", Some(touched))
+        ]
+    );
+    assert_eq!(report.errors.len(), 1, "{report}");
+    assert!(report.errors[0].contains("no record"), "{report}");
+    assert_eq!(
+        uploads(),
+        [rotated, touched].map(|id| format!("/Items/{id}/Images/Primary"))
+    );
+    assert_eq!(store.original_ids().expect("originals"), [unknown]);
+    let left: Vec<ItemId> = store
+        .rotation()
+        .expect("rotation")
+        .items
+        .into_keys()
+        .collect();
+    assert_eq!(left, [unknown]);
+
+    store.save_original(rotated, &original()).expect("original");
+    std::fs::write(dir.path().join("posters/state.json"), b"{").expect("corrupt state");
+    let report = restore(&live).await.expect("restore");
+    assert!(report.is_ok(), "{report}");
+    assert_eq!(report.changes.len(), 2);
+    assert_eq!(uploads().len(), 4);
+    assert!(store.original_ids().expect("originals").is_empty());
+}
