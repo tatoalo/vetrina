@@ -65,3 +65,6 @@ shelf_max_titles = 20
 shelf_prefix = ""
 shelf_language = "English"
 shelf_catalogue_limit = 600
+
+# [curator.headers]
+# x-opencode-session = "vetrina"

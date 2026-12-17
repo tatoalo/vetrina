@@ -70,6 +70,7 @@ The config file is TOML, read from `--config`, else `$VETRINA_CONFIG`, else `/co
 | `curator.shelf_prefix` | `""` | prepended to every shelf's collection name (at most 40 characters) |
 | `curator.shelf_language` | `English` | language of the shelf names |
 | `curator.shelf_catalogue_limit` | `600` | above this many titles, a sample that changes weekly is sent instead of the whole catalogue (up to 5000) |
+| `curator.headers` | empty | table of extra HTTP headers sent with every model request, name to value (at most 16; `authorization`, `content-type`, `content-length`, `host` and `user-agent` are refused) |
 
 ### Posters
 
@@ -112,7 +113,7 @@ tags = ["easter", "easter bunny"]
 
 ### Curator
 
-The curator asks a language model for judgement. It is off by default and needs `base_url` and `model`. It speaks the OpenAI Chat Completions format and nothing else, so any compatible server works. Only the title, original title, year, kind, genres and a shortened overview are sent to the model; never ids, paths, tags, users or watch data. Answers are requested as strict JSON, falling back to plain JSON mode and then to a plain prompt on servers that do not support it, and are checked locally: the model can only ever refer to titles it was shown.
+The curator asks a language model for judgement. It is off by default and needs `base_url` and `model`. It speaks the OpenAI Chat Completions format and nothing else, so any compatible server works. Only the title, original title, year, kind, genres and a shortened overview are sent to the model; never ids, paths, tags, users or watch data. Answers are requested as strict JSON, falling back to plain JSON mode and then to a plain prompt on servers that do not support it, and are checked locally: the model can only ever refer to titles it was shown. Some providers want an extra header on every request, for example OpenCode Go (`https://opencode.ai/inference/go/openai/v1`) refuses requests without `x-opencode-session`, which `[curator.headers]` adds; header values are not treated as secrets and may appear in logs, so keys belong in `VETRINA_LLM_API_KEY`, never there.
 
 `curator.classify` judges how well each title fits each configured season and writes `verdicts.json`, which the seasons module reads. Answers are cached per title and asked again only when the title's metadata, the seasons, the model or the prompt change; a large library is worked through over several runs, `max_requests` at a time. If its cache or `verdicts.json` cannot be read, the job stops and names the file to delete; titles whose cached answer was lost keep their previous verdicts until they are asked again, so a lost cache never shrinks a season. A dry-run still asks the model and caches the answers, but does not write `verdicts.json`.
 
