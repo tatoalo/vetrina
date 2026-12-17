@@ -32,7 +32,6 @@ jobs:
         run: |
           missing=""
           command -v cc >/dev/null 2>&1 || missing="$missing gcc libc6-dev"
-          command -v zstd >/dev/null 2>&1 || missing="$missing zstd"
           if [ -n "$missing" ]; then
             sudo apt-get update -q
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends $missing
@@ -46,14 +45,6 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_TOOLCHAIN"
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target
-          key: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
