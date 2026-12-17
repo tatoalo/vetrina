@@ -41,18 +41,43 @@ The config file is TOML, read from `--config`, else `$VETRINA_CONFIG`, else `/co
 | `posters.schedule` | `30 4 * * *` | cron expression, five fields, in `timezone` |
 | `seasons.enabled` | `false` | enable seasonal collections |
 | `seasons.schedule` | `0 5 * * *` | cron expression |
+| `seasons.min_confidence` | `0.7` | lowest classifier confidence that puts a title into a season (0 to 1) |
+| `seasons.min_items` | `3` | a season's collection exists only while it has at least this many titles |
+| `seasons.list_cache_hours` | `24` | how long a fetched MDBList list is reused before it is fetched again |
 | `seasons.season` | none | the seasons, as `[[seasons.season]]` tables, see below |
 | `curator.enabled` | `false` | enable the LLM curator |
 | `curator.classify_schedule` | `0 3 * * *` | when titles are classified into seasons |
 | `curator.shelves_schedule` | `30 5 * * 1` | when weekly shelves are rebuilt |
 
-Each season has a `key` (lowercase letters, digits and dashes, unique), a `name` (the collection name people see) and an optional `hint` describing what belongs in it, which the curator hands to its classifier:
+Each season has a `key` (lowercase letters, digits and dashes, unique), a `name` (the collection name people see) and an optional `hint` describing what belongs in it, which the curator hands to its classifier. The `seasons` job keeps one collection per season: it exists while today, in `timezone`, falls inside the season's `window`, and holds the movies and series of the allow-listed libraries that match any of the season's sources.
+
+| Key | Meaning |
+| --- | --- |
+| `window` | `MM-DD..MM-DD`, both days included, may wrap the new year (`12-01..01-06`); either end may instead be relative to Easter Sunday (`easter-14..easter+1`, at most 180 days away); a season without a window is never active |
+| `lists` | MDBList lists by id (`8113`) or `user/slug` (`"hdlists/christmas-movies"`), matched by IMDb or TMDB id |
+| `tags` | item tags, matched case-insensitively |
+| `include` | titles that always belong, matched case-insensitively against the title or original title, optionally with the year: `"Home Alone (1990)"` |
+| `exclude` | titles that never belong, same form; wins over every source |
+
+Titles the curator classified into the season with at least `min_confidence` belong too. The collection is created when the season opens, kept in step with its sources and deleted when the season closes or drops below `min_items`; renaming a season replaces its collection, and a collection someone else created with the same name is left alone and reported. A failing source never shrinks a collection: a list that cannot be fetched falls back to its last cached copy, and a season with a source that has no usable data at all is left exactly as it is for that run. Lists are cached in `seasons/lists.json`, also in dry-run, and fetched again only after `list_cache_hours`, at one request per 1000 titles.
 
 ```toml
 [[seasons.season]]
 key = "christmas"
 name = "Christmas"
 hint = "Christmas and winter holiday films: Santa, snow, family gatherings, end of year"
+window = "12-01..01-06"
+lists = [8113]
+tags = ["christmas"]
+include = ["Die Hard (1988)"]
+exclude = ["Gremlins 2: The New Batch"]
+
+[[seasons.season]]
+key = "easter"
+name = "Easter"
+hint = "Easter and spring films: bunnies, egg hunts, Holy Week, Passover"
+window = "easter-14..easter+1"
+tags = ["easter", "easter bunny"]
 ```
 
 Secrets come only from the environment and are never printed:
