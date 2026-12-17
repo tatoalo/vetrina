@@ -433,7 +433,10 @@ async fn existing(ctx: &Context, ids: &[ItemId]) -> Result<HashSet<ItemId>, jell
 async fn restore(ctx: &Context) -> anyhow::Result<Report> {
     let mut report = ctx.report();
     let store = Store::new(ctx.state(), !ctx.dry_run());
-    let mut rotation = store.rotation()?;
+    let mut rotation = store.rotation().unwrap_or_else(|error| {
+        warn!(%error, "the rotation state is unreadable; restoring every saved original without checking for posters changed by hand");
+        Rotation::default()
+    });
     let ids = store.original_ids()?;
     let current: HashMap<ItemId, LibraryItem> = ctx
         .jellyfin()

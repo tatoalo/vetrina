@@ -316,7 +316,7 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
 }
 
 #[tokio::test]
-async fn restore_leaves_posters_changed_by_hand() {
+async fn restore_leaves_posters_changed_by_hand_and_survives_a_corrupt_state() {
     let server = MockServer::start(fake_jellyfin()).await;
     let dir = TempDir::new();
     let state = StateStore::open(dir.path()).expect("state");
@@ -377,4 +377,13 @@ async fn restore_leaves_posters_changed_by_hand() {
     assert_eq!(uploads(), [format!("/Items/{rotated}/Images/Primary")]);
     assert!(store.original_ids().expect("originals").is_empty());
     assert!(store.rotation().expect("rotation").items.is_empty());
+
+    store.save_original(failed, &original()).expect("original");
+    std::fs::write(dir.path().join("posters/state.json"), b"{").expect("corrupt state");
+    let report = restore(&live).await.expect("restore");
+    assert!(report.is_ok(), "{report}");
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].item, Some(failed));
+    assert_eq!(uploads().len(), 2);
+    assert!(store.original_ids().expect("originals").is_empty());
 }
