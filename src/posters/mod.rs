@@ -196,7 +196,6 @@ async fn scan(ctx: &Context, skip_tag: &str) -> Result<Option<Vec<Title>>, jelly
         }
         titles.extend(
             page.into_iter()
-                .filter(|item| matches!(item.kind, ItemKind::Movie | ItemKind::Series))
                 .filter(|item| seen.insert(item.id))
                 .map(|item| Title::new(item, skip_tag)),
         );
