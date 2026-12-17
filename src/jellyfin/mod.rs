@@ -3,6 +3,8 @@ mod error;
 mod images;
 mod items;
 mod scan;
+#[cfg(test)]
+mod tests;
 mod types;
 
 use std::collections::BTreeSet;

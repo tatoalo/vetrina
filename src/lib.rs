@@ -16,6 +16,8 @@ pub mod scheduler;
 pub mod seasons;
 pub mod secret;
 pub mod state;
+#[cfg(test)]
+mod testkit;
 pub mod verdicts;
 
 pub const VERSION: &str = match option_env!("VETRINA_VERSION") {
