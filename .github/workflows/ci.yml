@@ -23,7 +23,8 @@ env:
 
 jobs:
   check:
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    if: vars.CI_RUNNER != ''
+    runs-on: ${{ vars.CI_RUNNER }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

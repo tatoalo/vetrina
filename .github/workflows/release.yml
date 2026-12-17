@@ -19,7 +19,8 @@ permissions:
 
 jobs:
   release:
-    runs-on: ${{ vars.RELEASE_RUNNER || 'ubuntu-latest' }}
+    if: vars.RELEASE_RUNNER != ''
+    runs-on: ${{ vars.RELEASE_RUNNER }}
     timeout-minutes: 30
     env:
       IMAGE: ghcr.io/tatoalo/vetrina
@@ -43,6 +44,9 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/docker-config.XXXXXX")
+          export DOCKER_CONFIG
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker build \
             --build-arg VETRINA_VERSION="$VERSION" \
