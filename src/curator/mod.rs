@@ -5,8 +5,10 @@ mod shelves;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
 
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 
@@ -35,6 +37,56 @@ pub struct Config {
     pub shelf_prefix: String,
     pub shelf_language: String,
     pub shelf_catalogue_limit: usize,
+    pub headers: Headers,
+}
+
+const MAX_HEADERS: usize = 16;
+const RESERVED_HEADERS: [&str; 5] = [
+    "authorization",
+    "content-type",
+    "user-agent",
+    "content-length",
+    "host",
+];
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(try_from = "BTreeMap<String, String>")]
+pub struct Headers(HeaderMap);
+
+impl Headers {
+    pub fn map(&self) -> &HeaderMap {
+        &self.0
+    }
+}
+
+impl TryFrom<BTreeMap<String, String>> for Headers {
+    type Error = String;
+
+    fn try_from(table: BTreeMap<String, String>) -> Result<Self, String> {
+        if table.len() > MAX_HEADERS {
+            return Err(format!(
+                "`curator.headers` lists {} headers, expected at most {MAX_HEADERS}",
+                table.len()
+            ));
+        }
+        let mut headers = HeaderMap::new();
+        for (name, value) in table {
+            let parsed = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| format!("`curator.headers.{name}` is not a valid HTTP header name"))?;
+            if RESERVED_HEADERS.contains(&parsed.as_str()) {
+                return Err(format!(
+                    "`curator.headers.{name}` is not allowed: vetrina sets this header itself"
+                ));
+            }
+            let value = HeaderValue::from_str(&value).map_err(|_| {
+                format!("`curator.headers.{name}` is not a valid HTTP header value")
+            })?;
+            if headers.insert(parsed, value).is_some() {
+                return Err(format!("`curator.headers.{name}` is listed twice"));
+            }
+        }
+        Ok(Self(headers))
+    }
 }
 
 impl Default for Config {
@@ -58,6 +110,7 @@ impl Default for Config {
             shelf_prefix: String::new(),
             shelf_language: "English".into(),
             shelf_catalogue_limit: 600,
+            headers: Headers::default(),
         }
     }
 }
