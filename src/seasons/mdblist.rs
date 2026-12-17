@@ -5,9 +5,9 @@ use jiff::{SignedDuration, Timestamp};
 use reqwest::Url;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use tracing::{info, warn};
+use tracing::info;
 
-use crate::http::{Fetched, Http, RetryPolicy, redact};
+use crate::http::Fetched;
 use crate::job::Context;
 use crate::model::{ItemKind, ProviderIds};
 use crate::report::{Report, describe};
@@ -231,15 +231,14 @@ async fn pages(
         .push("lists")
         .extend(list.segments())
         .push("items");
-    let policy = ctx.http().policy();
-    let http = ctx.http().clone().with_policy(RetryPolicy {
-        retries: 0,
-        ..policy
-    });
+    let http = ctx.http();
     let mut fetched = List::empty(ctx.now().timestamp());
     let mut items = 0;
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
+        if ctx.cancelled() {
+            return Err("stopped by a shutdown".into());
+        }
         let mut page_url = url.clone();
         {
             let mut query = page_url.query_pairs_mut();
@@ -254,7 +253,7 @@ async fn pages(
             movies,
             shows,
             pagination,
-        } = get(ctx, &http, policy, page_url).await?;
+        } = decode(http.fetch(http.client().get(page_url)).await)?;
         items += fetched.absorb(movies, shows);
         let next = match pagination {
             Pagination {
@@ -275,41 +274,6 @@ async fn pages(
         "the list has more than {} items",
         MAX_PAGES * PAGE_LIMIT
     ))
-}
-
-async fn get(ctx: &Context, http: &Http, policy: RetryPolicy, url: Url) -> Result<Page, String> {
-    let mut attempt = 0;
-    loop {
-        if ctx.cancelled() {
-            return Err("stopped by a shutdown".into());
-        }
-        let outcome = http
-            .fetch(http.client().get(url.clone()))
-            .await
-            .map_err(reqwest::Error::without_url);
-        let reason = match &outcome {
-            Ok(fetched) if matches!(fetched.status.as_u16(), 500 | 502 | 503 | 504) => {
-                Some(fetched.status.to_string())
-            }
-            Err(error) if !(error.is_builder() || error.is_redirect() || error.is_decode()) => {
-                Some(describe(error))
-            }
-            _ => None,
-        };
-        let Some(reason) = reason.filter(|_| attempt < policy.retries) else {
-            return decode(outcome);
-        };
-        let delay = policy.delay(attempt);
-        attempt += 1;
-        warn!(
-            url = %redact(&url),
-            attempt,
-            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-            %reason,
-            "retrying MDBList request"
-        );
-        tokio::time::sleep(delay).await;
-    }
 }
 
 fn decode(outcome: reqwest::Result<Fetched>) -> Result<Page, String> {
