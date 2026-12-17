@@ -175,6 +175,7 @@ impl<'a> Llm<'a> {
                 },
                 None => match &answer.refusal {
                     Some(refusal) => format!("the model refused: {}", clip(refusal)),
+                    None if answer.content.trim().is_empty() => "the answer was empty".into(),
                     None => "the answer contains no JSON object".into(),
                 },
             };
@@ -187,7 +188,9 @@ impl<'a> Llm<'a> {
             }
             repaired = true;
             warn!(task = task.name, %problem, "the model answer is unusable; asking once for a correction");
-            messages.push(json!({ "role": "assistant", "content": answer.content }));
+            if !answer.content.trim().is_empty() {
+                messages.push(json!({ "role": "assistant", "content": answer.content }));
+            }
             messages.push(json!({
                 "role": "user",
                 "content": format!(
