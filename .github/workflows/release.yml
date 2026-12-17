@@ -1,0 +1,65 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Dockerfile"
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ${{ vars.RELEASE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/tatoalo/vetrina
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pick the version
+        id: version
+        run: |
+          base="v$(date -u +%Y.%m.%d)"
+          taken=$(git ls-remote --tags origin "refs/tags/${base}*" | sed 's|.*refs/tags/||')
+          tag="$base"
+          n=0
+          while printf '%s\n' $taken | grep -qx "$tag"; do
+            n=$((n + 1))
+            tag="$base.$n"
+          done
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+      - name: Build and push the image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build \
+            --build-arg VETRINA_VERSION="$VERSION" \
+            --label org.opencontainers.image.revision="${{ github.sha }}" \
+            --label org.opencontainers.image.version="$VERSION" \
+            --tag "$IMAGE:$VERSION" \
+            --tag "$IMAGE:latest" \
+            .
+          docker push "$IMAGE:$VERSION"
+          docker push "$IMAGE:latest"
+      - name: Tag and publish the release
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "${{ github.api_url }}/repos/${{ github.repository }}/releases" \
+            -d "{\"tag_name\":\"$TAG\",\"target_commitish\":\"${{ github.sha }}\",\"name\":\"$TAG\",\"generate_release_notes\":true}" \
+            > /dev/null
