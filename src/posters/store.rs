@@ -28,6 +28,8 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Content>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<Timestamp>,
@@ -36,21 +38,51 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn rotated(&mut self, at: Timestamp, tag: Option<String>, url: String) {
+    pub fn rotated(
+        &mut self,
+        at: Timestamp,
+        tag: Option<String>,
+        url: String,
+        content: Option<Content>,
+    ) {
         self.changed = Some(at);
         self.tag = tag;
         self.url = Some(url);
+        self.content = content;
         self.failed = None;
     }
 
-    pub fn fail(&mut self, at: Timestamp, tag: Option<String>) {
+    pub fn fail(&mut self, at: Timestamp, sent: bool) {
         self.failed = Some(at);
-        self.tag = tag;
+        if sent {
+            self.tag = None;
+        }
     }
 
     pub fn last_try(&self) -> Option<Timestamp> {
         self.changed.max(self.failed)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Content {
+    pub size: u64,
+    pub fnv: u64,
+}
+
+impl Content {
+    pub fn of(bytes: &[u8]) -> Self {
+        Self {
+            size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            fnv: fnv(bytes),
+        }
+    }
+}
+
+pub fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
