@@ -4,7 +4,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::anyhow;
 use jiff::Timestamp;
@@ -72,10 +72,23 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
     let mut report = ctx.report();
     let store = Store::new(ctx.state(), !ctx.dry_run());
     let mut rotation = store.rotation()?;
+    let rules = Rules {
+        languages: &config.languages,
+        min_width: config.min_width,
+        size: usize::try_from(config.pool_size).unwrap_or(usize::MAX),
+    };
+    let fingerprint = rules.fingerprint();
     let mut pools = store.pools().unwrap_or_else(|error| {
         warn!(%error, "the poster pool cache is unreadable; rebuilding it");
         Pools::default()
     });
+    let rebuilt = pools.rules != fingerprint;
+    if rebuilt {
+        pools = Pools {
+            rules: fingerprint,
+            items: BTreeMap::new(),
+        };
+    }
     let Some(titles) = scan(ctx, &config.skip_tag).await? else {
         return Ok(report);
     };
@@ -99,11 +112,6 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
     }
 
     let budget = usize::try_from(config.max_per_run).unwrap_or(usize::MAX);
-    let rules = Rules {
-        languages: &config.languages,
-        min_width: config.min_width,
-        size: usize::try_from(config.pool_size).unwrap_or(usize::MAX),
-    };
     debug!(
         titles = titles.len(),
         due = due.len(),
@@ -115,7 +123,7 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
             break;
         }
         let title = &titles[index];
-        let stale = pools.get(&title.id).is_none_or(|pool| {
+        let stale = pools.items.get(&title.id).is_none_or(|pool| {
             calendar.days_since(pool.fetched) >= i64::from(config.pool_refresh_days)
         });
         if stale && lookups < budget {
@@ -126,7 +134,9 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
                 .await
             {
                 Ok(candidates) => {
-                    pools.insert(title.id, Pool::build(candidates, rules, now));
+                    pools
+                        .items
+                        .insert(title.id, Pool::build(candidates, rules, now));
                 }
                 Err(error) => {
                     report.error(format_args!(
@@ -138,7 +148,7 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
                 }
             }
         }
-        let Some(pool) = pools.get(&title.id) else {
+        let Some(pool) = pools.items.get(&title.id) else {
             continue;
         };
         let current = rotation
@@ -174,10 +184,10 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
         }
     }
 
-    let cached = pools.len();
+    let cached = pools.items.len();
     let scanned: HashSet<ItemId> = titles.iter().map(|title| title.id).collect();
-    pools.retain(|id, _| scanned.contains(id));
-    if lookups > 0 || pools.len() != cached {
+    pools.items.retain(|id, _| scanned.contains(id));
+    if rebuilt || lookups > 0 || pools.items.len() != cached {
         store.save_pools(&pools)?;
     }
     Ok(report)

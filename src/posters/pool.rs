@@ -48,6 +48,17 @@ pub struct Rules<'a> {
     pub size: usize,
 }
 
+impl Rules<'_> {
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.languages.join(","),
+            self.min_width,
+            self.size
+        )
+    }
+}
+
 struct Ranked {
     preference: usize,
     score: f64,

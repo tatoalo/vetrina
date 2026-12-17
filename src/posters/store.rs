@@ -27,7 +27,11 @@ pub struct Entry {
     pub url: String,
 }
 
-pub type Pools = BTreeMap<ItemId, Pool>;
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Pools {
+    pub rules: String,
+    pub items: BTreeMap<ItemId, Pool>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Store<'a> {
