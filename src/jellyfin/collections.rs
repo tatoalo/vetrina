@@ -120,16 +120,20 @@ impl Client {
                         name: name.to_owned(),
                     });
                 }
-                let at = self
-                    .item(created.id)
-                    .await?
-                    .and_then(|item| item.date_created)
-                    .ok_or(Error::Unsupported(
-                        "Jellyfin did not report when the new collection was created",
-                    ))?;
-                self.inner
-                    .owned
-                    .commit(&folder, self.scope(), created.id, at)?;
+                let item = self.item(created.id).await?;
+                let at =
+                    item.as_ref()
+                        .and_then(|item| item.date_created)
+                        .ok_or(Error::Unsupported(
+                            "Jellyfin did not report when the new collection was created",
+                        ))?;
+                self.inner.owned.commit(
+                    &folder,
+                    self.scope(),
+                    created.id,
+                    at,
+                    item.and_then(|item| item.path),
+                )?;
                 CollectionId::new(created.id)
             }
             None => CollectionId::new(self.next_placeholder()),
@@ -175,6 +179,11 @@ impl Client {
             return Ok(());
         }
         let Some(item) = self.item(item_id).await? else {
+            if let Some(path) = self.inner.owned.path_of(item_id)
+                && self.folder_exists(&path).await?
+            {
+                return Err(Error::Lingering { id: item_id, path });
+            }
             info!("the collection {id} is already gone");
             if !self.is_dry_run() {
                 self.inner.owned.remove(item_id)?;

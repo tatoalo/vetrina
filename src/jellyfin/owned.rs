@@ -22,6 +22,8 @@ struct Owner {
     created: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -121,6 +123,13 @@ impl Owned {
         })
     }
 
+    pub(super) fn path_of(&self, id: ItemId) -> Option<String> {
+        self.lock()
+            .collections
+            .get(&id)
+            .and_then(|entry| entry.path.clone())
+    }
+
     pub(super) fn has_pending(&self) -> bool {
         !self.lock().pending.is_empty()
     }
@@ -149,6 +158,7 @@ impl Owned {
         scope: Option<&str>,
         id: ItemId,
         created: Timestamp,
+        path: Option<String>,
     ) -> Result<(), StateError> {
         let mut registry = self.lock();
         take_pending(&mut registry, folder, scope);
@@ -158,6 +168,7 @@ impl Owned {
                 id,
                 created,
                 scope: scope.map(str::to_owned),
+                path,
             },
         );
         self.persist(&registry)
@@ -184,18 +195,19 @@ impl Owned {
             let latest = intent.started + CLAIM_AFTER;
             let found = listed.iter().find_map(|listed| {
                 let created = listed.date_created?;
-                let folder = folder_of_path(listed.path.as_deref()?);
-                (folder == intent.folder && created >= earliest && created <= latest)
-                    .then_some((listed.id, created))
+                let path = listed.path.as_deref()?;
+                (folder_of_path(path) == intent.folder && created >= earliest && created <= latest)
+                    .then(|| (listed.id, created, path.to_owned()))
             });
             match found {
-                Some((id, created)) => {
+                Some((id, created, path)) => {
                     if let Entry::Vacant(slot) = registry.collections.entry(id) {
                         info!(%id, folder = %intent.folder, "claiming a collection whose creation was interrupted");
                         slot.insert(Owner {
                             id,
                             created,
                             scope: intent.scope,
+                            path: Some(path),
                         });
                     }
                 }
