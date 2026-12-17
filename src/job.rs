@@ -22,7 +22,7 @@ type Runner = Box<dyn for<'a> Fn(&'a Context) -> JobFuture<'a>>;
 
 pub struct JobSpec {
     name: &'static str,
-    schedule: Schedule,
+    schedule: Option<Schedule>,
     runner: Runner,
 }
 
@@ -31,10 +31,24 @@ impl JobSpec {
     where
         F: AsyncFn(&Context) -> anyhow::Result<Report> + 'static,
     {
+        Self::build(name, Some(schedule.clone()), run)
+    }
+
+    pub fn manual<F>(name: &'static str, run: F) -> Self
+    where
+        F: AsyncFn(&Context) -> anyhow::Result<Report> + 'static,
+    {
+        Self::build(name, None, run)
+    }
+
+    fn build<F>(name: &'static str, schedule: Option<Schedule>, run: F) -> Self
+    where
+        F: AsyncFn(&Context) -> anyhow::Result<Report> + 'static,
+    {
         let run = Rc::new(run);
         Self {
             name,
-            schedule: schedule.clone(),
+            schedule,
             runner: erase(move |ctx| {
                 let run = Rc::clone(&run);
                 Box::pin(async move { run(ctx).await })
@@ -46,8 +60,12 @@ impl JobSpec {
         self.name
     }
 
-    pub fn schedule(&self) -> &Schedule {
-        &self.schedule
+    pub fn schedule(&self) -> Option<&Schedule> {
+        self.schedule.as_ref()
+    }
+
+    pub fn is_manual(&self) -> bool {
+        self.schedule.is_none()
     }
 
     pub fn run<'a>(&self, ctx: &'a Context) -> JobFuture<'a> {
@@ -56,6 +74,7 @@ impl JobSpec {
 
     pub fn next_run(&self, tz: &TimeZone, after: Timestamp) -> Option<ZonedDateTime> {
         self.schedule
+            .as_ref()?
             .next_after(&after.to_zoned_datetime(tz.clone()))
     }
 }

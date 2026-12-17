@@ -48,9 +48,12 @@ pub async fn run(app: &App, dry_run: bool) -> anyhow::Result<()> {
     let tz = app.config().timezone.clone();
     let mut queue: Vec<(Timestamp, &Job)> = Vec::new();
     for job in app.jobs().iter().filter(|job| job.enabled) {
+        let Some(schedule) = job.spec.schedule() else {
+            continue;
+        };
         match job.spec.next_run(tz.tz(), Timestamp::now()) {
             Some(next) => {
-                info!(job = job.spec.name(), schedule = %job.spec.schedule(), next = %next, "scheduled");
+                info!(job = job.spec.name(), %schedule, next = %next, "scheduled");
                 queue.push((next.timestamp(), job));
             }
             None => warn!(job = job.spec.name(), "schedule never fires; job ignored"),

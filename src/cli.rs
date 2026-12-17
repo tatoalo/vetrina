@@ -21,7 +21,7 @@ Usage: vetrina [--config <path>] <command>
 
 Commands:
   run [--dry-run]              run the scheduler until SIGTERM or SIGINT
-  once <job|all> [--dry-run]   run one job, or every enabled job, now and print the report
+  once <job|all> [--dry-run]   run one job, or every enabled scheduled job, now and print the report
   jobs                         list the jobs, their schedules and next run times
   check                        validate the config and the connection to Jellyfin
   health                       exit 0 when the daemon heartbeat is fresh
@@ -167,7 +167,10 @@ fn build_app(config: Config) -> anyhow::Result<App> {
 
 async fn once(app: &App, name: &str, dry_run: bool) -> anyhow::Result<ExitCode> {
     let selected: Vec<&Job> = if name == "all" {
-        app.jobs().iter().filter(|job| job.enabled).collect()
+        app.jobs()
+            .iter()
+            .filter(|job| job.enabled && !job.spec.is_manual())
+            .collect()
     } else {
         let job = app.job(name).ok_or_else(|| {
             let known: Vec<&str> = app.jobs().iter().map(|job| job.spec.name()).collect();
@@ -250,6 +253,7 @@ fn print_jobs(config: &Config, jobs: &[Job]) {
         .unwrap_or(0);
     for job in jobs {
         let next = match (job.enabled, job.spec.next_run(tz, now)) {
+            _ if job.spec.is_manual() => "only when named".to_owned(),
             (false, _) => "-".to_owned(),
             (true, None) => "never".to_owned(),
             (true, Some(next)) => next.strftime("%Y-%m-%d %H:%M %Z").to_string(),
@@ -258,7 +262,9 @@ fn print_jobs(config: &Config, jobs: &[Job]) {
             "job        {:width$}  {:8}  {:14}  next {next}",
             job.spec.name(),
             if job.enabled { "enabled" } else { "disabled" },
-            job.spec.schedule().as_str(),
+            job.spec
+                .schedule()
+                .map_or("manual", |schedule| schedule.as_str()),
         );
     }
 }
