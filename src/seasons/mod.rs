@@ -12,7 +12,7 @@ use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
-use crate::jellyfin::{Client, Collection, Error, Item, Query, Refusal};
+use crate::jellyfin::{Client, Collection, Error, ItemField, Refusal};
 use crate::job::{Context, JobSpec};
 use crate::model::{CollectionId, ItemId, ItemKind, SeasonKey};
 use crate::report::{Change, Report, describe};
@@ -83,12 +83,6 @@ pub fn jobs(config: &Config) -> Vec<JobSpec> {
 
 async fn sync(ctx: &Context) -> anyhow::Result<Report> {
     run(ctx, mdblist::API).await
-}
-
-#[derive(Deserialize)]
-struct Items {
-    #[serde(rename = "Items", default)]
-    items: Vec<Item>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,54 +212,31 @@ impl<'a> Run<'a> {
 
     async fn library(&mut self) -> Option<Vec<Entry>> {
         let ctx: &'a Context = self.ctx;
-        let jellyfin = ctx.jellyfin();
-        let limit = jellyfin.page_size();
+        let mut scan = ctx
+            .jellyfin()
+            .scan(&[ItemKind::Movie, ItemKind::Series])
+            .fields(&[
+                ItemField::ProviderIds,
+                ItemField::Tags,
+                ItemField::OriginalTitle,
+            ]);
         let mut library = Vec::new();
-        for folder in jellyfin.libraries() {
-            let mut start = 0;
-            loop {
-                if ctx.cancelled() {
+        loop {
+            if ctx.cancelled() {
+                return None;
+            }
+            match scan.next_page().await {
+                Ok(Some(page)) => library.extend(page.into_iter().map(Entry::new)),
+                Ok(None) => return Some(library),
+                Err(error) => {
+                    self.report.error(format_args!(
+                        "cannot read the libraries: {}",
+                        describe(&error)
+                    ));
                     return None;
                 }
-                let query = Query::new()
-                    .with("parentId", folder.id())
-                    .with("recursive", true)
-                    .list("includeItemTypes", [ItemKind::Movie, ItemKind::Series])
-                    .with("excludeLocationTypes", "Virtual")
-                    .with("collapseBoxSetItems", false)
-                    .with("fields", "ProviderIds,Tags,OriginalTitle")
-                    .with("sortBy", "SortName")
-                    .with("sortOrder", "Ascending")
-                    .with("startIndex", start)
-                    .with("limit", limit)
-                    .with("enableTotalRecordCount", false)
-                    .with("enableImages", false)
-                    .with("enableUserData", false);
-                let page: Items = match jellyfin.get_json("/Items", query).await {
-                    Ok(page) => page,
-                    Err(error) => {
-                        self.report.error(format_args!(
-                            "cannot read the library {}: {}",
-                            folder.name(),
-                            describe(&error)
-                        ));
-                        return None;
-                    }
-                };
-                let received = u32::try_from(page.items.len()).unwrap_or(u32::MAX);
-                library.extend(
-                    page.items
-                        .into_iter()
-                        .filter(|item| matches!(item.kind, ItemKind::Movie | ItemKind::Series))
-                        .map(Entry::new),
-                );
-                if received < limit {
-                    break;
-                }
-                start += received;
             }
         }
-        Some(library)
     }
 
     async fn reconcile(

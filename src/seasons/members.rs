@@ -4,8 +4,7 @@ use serde::de::{self, Deserialize, Deserializer};
 
 use super::Season;
 use super::mdblist::{List, ListRef};
-use crate::jellyfin::Item;
-use crate::model::{ItemId, ItemKind, ProviderIds};
+use crate::model::{ItemId, ItemKind, LibraryItem, ProviderIds};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Title {
@@ -59,7 +58,7 @@ impl<'de> Deserialize<'de> for Title {
 }
 
 impl Entry {
-    pub fn new(item: Item) -> Self {
+    pub fn new(item: LibraryItem) -> Self {
         let mut ids = item.provider_ids;
         ids.imdb = ids
             .imdb
@@ -70,7 +69,7 @@ impl Entry {
             kind: item.kind,
             name: item.name.trim().to_lowercase(),
             original: item.original_title.map(|title| title.trim().to_lowercase()),
-            year: item.production_year,
+            year: item.year,
             tags: item
                 .tags
                 .iter()
