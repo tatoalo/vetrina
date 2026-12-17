@@ -264,6 +264,8 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
     let state_file = dir.path().join("posters/state.json");
     let downloads = Arc::new(Mutex::new((0, None)));
     let server_downloads = Arc::clone(&downloads);
+    let stop = Cancel::default();
+    let server_stop = stop.clone();
     let fallback = fake_jellyfin();
     let server = MockServer::start(move |request| {
         let Ok(mut downloads) = server_downloads.lock() else {
@@ -293,7 +295,8 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
                 .is_none_or(|start| start == "0")
                 .then(|| {
                     json!({ "Id": SERIES_A, "Name": "Delta", "Type": "Series", "Path": "/media/shows/Delta",
-                            "DateCreated": "2026-12-17T11:05:10.0456011Z", "ImageTags": { "Primary": tag } })
+                            "DateCreated": "2026-12-17T11:05:10.0456011Z", "ImageTags": { "Primary": &tag },
+                            "ImageBlurHashes": { "Primary": { tag.clone(): "d25ENr$*0#Nds;ofWqaf9uNH-UxGkCjZoKofI;f6oJWW" } } })
                 })
                 .into_iter()
                 .collect();
@@ -302,6 +305,7 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
         if request.path == format!("/Items/{SERIES_A}/RemoteImages/Download") {
             downloads.1 = std::fs::read(&state_file).ok();
             downloads.0 += 1;
+            server_stop.cancel();
         }
         fallback(request)
     })
@@ -414,9 +418,19 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
     let after = std::fs::read(dir.path().join("posters/state.json")).expect("state file");
     assert_eq!(before, after);
 
-    let report = rotate(&live).await.expect("rotate again");
+    let stoppable = Context {
+        cancel: stop,
+        ..context(
+            &server,
+            &dir,
+            client(&server, &dir, Mode::Live).await,
+            false,
+        )
+    };
+    let report = rotate(&stoppable).await.expect("rotate again");
     assert_eq!(report.changes.len(), 1, "{report}");
     assert_eq!(report.changes[0].item, Some(series));
+    assert_eq!(downloads.lock().expect("downloads").0, 1);
     let crashed = downloads
         .lock()
         .expect("downloads")

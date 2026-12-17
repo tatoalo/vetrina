@@ -207,7 +207,7 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
                 .as_deref()
                 .zip(blur.as_deref())
                 .is_some_and(|(before, after)| likeness::alike(before, after));
-            if !alike || tries == TRIES {
+            if !alike || tries == TRIES || ctx.cancelled() {
                 break;
             }
             seen.push(&poster.url);
