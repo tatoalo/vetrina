@@ -73,7 +73,7 @@ fn classify_answers_cannot_reach_unlisted_titles() {
 #[test]
 fn shelf_answers_keep_only_valid_shelves() {
     let avoid: HashSet<String> = ["snow days".to_owned(), "christmas".to_owned()].into();
-    let taken: HashSet<String> = ["weekly: their list".to_owned()].into();
+    let taken: HashSet<String> = ["weekly their list".to_owned()].into();
     let rules = Rules {
         count: 2,
         min: 3,
@@ -84,9 +84,9 @@ fn shelf_answers_keep_only_valid_shelves() {
     };
     let answer = json!({ "shelves": [
         { "name": "Snow Days", "titles": [1, 2, 3] },
-        { "name": "Their List", "titles": [1, 2, 3] },
+        { "name": "Their: List", "titles": [1, 2, 3] },
         { "name": "Too Small", "titles": [1, 1, 2, 0, 99] },
-        { "name": "  \"Night   Owls\" ", "titles": [5, 5, 4, 3, 2, 1, 6] },
+        { "name": "  \"Night / Owls?\" ", "titles": [5, 5, 4, 3, 2, 1, 6] },
         { "name": "night owls", "titles": [1, 2, 3] },
         { "name": "", "titles": [1, 2, 3] },
         { "name": "Second", "titles": [1, 2, 3] },
@@ -109,6 +109,12 @@ fn shelf_answers_keep_only_valid_shelves() {
     let none = json!({ "shelves": [{ "name": "Tiny", "titles": [1, 2] }] });
     let problem = shelves::read_answer(&none, 5, &rules).expect_err("no usable shelf");
     assert!(problem.contains("at least 3"), "{problem}");
+
+    assert_eq!(shelves::retire_count(4, 1, 4), 1);
+    assert_eq!(shelves::retire_count(4, 4, 4), 4);
+    assert_eq!(shelves::retire_count(2, 4, 4), 2);
+    assert_eq!(shelves::retire_count(4, 1, 2), 3);
+    assert_eq!(shelves::retire_count(0, 3, 4), 0);
 }
 
 #[test]

@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -10,7 +11,7 @@ use vetrina::app::App;
 use vetrina::config::Config;
 use vetrina::jellyfin::{Client, Collection, Mode};
 use vetrina::job::Cancel;
-use vetrina::model::{ItemId, ItemKind, LibraryItem, SeasonKey};
+use vetrina::model::{CollectionId, ItemId, ItemKind, LibraryItem, SeasonKey};
 use vetrina::report::Report;
 use vetrina::secret::{Secret, Secrets};
 use vetrina::state::StateStore;
@@ -56,6 +57,13 @@ macro_rules! check {
             return Err(format!($($message)+));
         }
     };
+}
+
+fn unique() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after 1970")
+        .as_millis()
 }
 
 struct Scratch(PathBuf);
@@ -214,6 +222,22 @@ async fn titles(client: &Client) -> Vec<LibraryItem> {
     items
 }
 
+async fn settle(client: &Client, id: CollectionId) {
+    for _ in 0..40 {
+        let refreshed = client
+            .item(id.item_id())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|item| !item.genres.is_empty());
+        if refreshed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+}
+
 async fn shelves(app: &App, prefix: &str) -> Vec<Collection> {
     app.connect(Mode::Live)
         .await
@@ -331,10 +355,11 @@ async fn classify_degrades_caches_and_writes_verdicts() {
     let live = app.connect(Mode::Live).await.expect("connect");
     let grouped = *expected.first().expect("a christmas title");
     let group = live
-        .create_collection(&format!("{PREFIX}group-{}", std::process::id()), &[grouped])
+        .create_collection(&format!("{PREFIX}group-{}", unique()), &[grouped])
         .await
         .expect("create a collection");
     let second = run(&app, "curator.classify", false).await;
+    settle(&live, group).await;
     live.delete_collection(group)
         .await
         .expect("delete the collection");
@@ -345,13 +370,47 @@ async fn classify_degrades_caches_and_writes_verdicts() {
         .expect("readable verdicts")
         .expect("verdicts written");
     assert_eq!(again.seasons, verdicts.seasons);
+
+    let written = std::fs::read(scratch.0.join("verdicts.json")).expect("verdicts file");
+    let cache = scratch.0.join("curator/classify.json");
+    std::fs::write(&cache, "{ not json").expect("corrupt the cache");
+    let corrupt = run(&app, "curator.classify", false).await;
+    assert!(
+        corrupt
+            .errors
+            .iter()
+            .any(|error| error.contains("curator/classify.json") && error.contains("delete it")),
+        "{corrupt}"
+    );
+    assert_eq!(model.seen().len(), seen.len());
+    assert_eq!(
+        std::fs::read(scratch.0.join("verdicts.json")).expect("verdicts file"),
+        written
+    );
+
+    std::fs::remove_file(&cache).expect("drop the cache");
+    let capped = self::app(
+        &server,
+        &scratch,
+        &format!(
+            "base_url = {:?}\nclassify_batch_size = 10\nmax_requests = 3",
+            model.url
+        ),
+    );
+    let rebuilt = run(&capped, "curator.classify", false).await;
+    assert!(rebuilt.is_ok(), "{rebuilt}");
+    assert_eq!(model.seen().len(), seen.len() + 3);
+    let kept = Verdicts::load(&state)
+        .expect("readable verdicts")
+        .expect("verdicts written");
+    assert_eq!(kept.seasons, verdicts.seasons);
 }
 
 #[tokio::test]
 async fn shelves_replace_last_week_and_survive_bad_answers() {
     let server = require_server!();
     let scratch = Scratch::new("shelves");
-    let prefix = format!("{PREFIX}{}-", std::process::id());
+    let prefix = format!("{PREFIX}{}-", unique());
     let round = Arc::new(AtomicUsize::new(1));
     let picked: Arc<Mutex<HashMap<String, BTreeSet<String>>>> = Arc::default();
     let model = Model::start({
@@ -377,10 +436,15 @@ async fn shelves_replace_last_week_and_survive_bad_answers() {
             let mut picks = picked.lock().expect("picked");
             picks.insert(snowy.clone(), names(&[1, 2, 3, 4]));
             picks.insert(minds.clone(), names(&[5, 6, 7, 8]));
+            let minds_titles = if round == 3 {
+                json!([5, 5])
+            } else {
+                json!([5, 6, 7, 7, 8])
+            };
             let answer = json!({ "shelves": [
                 { "name": "Too Short", "titles": [1, 1] },
                 { "name": snowy, "titles": [1, 2, 3, 4, 4, 999] },
-                { "name": minds, "titles": [5, 6, 7, 7, 8] },
+                { "name": minds, "titles": minds_titles },
             ] });
             completion(&answer.to_string())
         }
@@ -431,17 +495,24 @@ async fn exercise_shelves(
     );
 
     let mut previous: Vec<Collection> = Vec::new();
-    for week in 1..=2 {
+    for week in 1..=3 {
         round.store(week, Ordering::SeqCst);
         let report = run(app, "curator.shelves", false).await;
         check!(report.is_ok(), "week {week} failed: {report}");
         let current = shelves(app, prefix).await;
         let names: BTreeSet<String> = current.iter().map(|c| c.name.clone()).collect();
-        let wanted: BTreeSet<String> = [
-            format!("{prefix}Snowy Nights {week}"),
-            format!("{prefix}Mind Benders {week}"),
-        ]
-        .into();
+        let wanted: BTreeSet<String> = match week {
+            3 => [
+                format!("{prefix}Mind Benders 2"),
+                format!("{prefix}Snowy Nights 3"),
+            ]
+            .into(),
+            _ => [
+                format!("{prefix}Snowy Nights {week}"),
+                format!("{prefix}Mind Benders {week}"),
+            ]
+            .into(),
+        };
         check!(names == wanted, "week {week} shelves are {names:?}");
         for collection in &current {
             check!(collection.owned, "{} is not owned", collection.name);
@@ -467,12 +538,20 @@ async fn exercise_shelves(
                 "{shelf} holds {members:?}, expected {expected:?}"
             );
         }
-        check!(
-            previous
-                .iter()
-                .all(|old| current.iter().all(|new| new.id != old.id)),
-            "week {week} kept an old shelf"
-        );
+        let carried: BTreeSet<String> = current
+            .iter()
+            .filter(|new| previous.iter().any(|old| old.id == new.id))
+            .map(|collection| collection.name.clone())
+            .collect();
+        let expected: BTreeSet<String> = match week {
+            3 => [format!("{prefix}Mind Benders 2")].into(),
+            _ => BTreeSet::new(),
+        };
+        check!(carried == expected, "week {week} carried {carried:?} over");
+        let client = app.connect(Mode::Live).await.map_err(|e| e.to_string())?;
+        for collection in &current {
+            settle(&client, collection.id).await;
+        }
         previous = current;
     }
 
