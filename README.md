@@ -39,7 +39,7 @@ The config file is TOML, read from `--config`, else `$VETRINA_CONFIG`, else `/co
 | `http.retries` | `3` | retries on 429, 5xx and network errors, with jittered exponential backoff |
 | `posters.enabled` | `false` | enable poster rotation |
 | `posters.schedule` | `30 4 * * *` | cron expression, five fields, in `timezone` |
-| `posters.cooldown_days` | `7` | calendar days before the same title is changed again (1 to 3650) |
+| `posters.cooldown_days` | `7` | calendar days before the same title is changed again, or tried again after a failed change (1 to 3650) |
 | `posters.max_per_run` | `25` | most titles changed, and most artwork lookups, per run (1 to 1000) |
 | `posters.pool_size` | `8` | candidate posters kept per title (2 to 50) |
 | `posters.pool_refresh_days` | `30` | age in days after which a title's candidates are fetched again (1 to 3650) |
@@ -62,7 +62,7 @@ The config file is TOML, read from `--config`, else `$VETRINA_CONFIG`, else `/co
 | `curator.timeout_secs` | `120` | timeout of one model request (1 to 3600) |
 | `curator.max_tokens` | unset | sent only when set (16 to 1000000) |
 | `curator.temperature` | unset | sent only when set (0 to 2) |
-| `curator.max_requests` | `20` | hard cap on model requests per job run, retries of a malformed answer included (1 to 1000) |
+| `curator.max_requests` | `20` | hard cap on model requests per job run, including format fallbacks and the one-time correction request (1 to 1000); 429 and 503 answers are retried up to `http.retries` times without counting |
 | `curator.classify_batch_size` | `25` | titles per classify request (1 to 200) |
 | `curator.shelf_count` | `4` | shelves built each week (1 to 12) |
 | `curator.shelf_min_titles` | `6` | shelves with fewer valid titles are dropped (1 to 100) |
@@ -73,9 +73,9 @@ The config file is TOML, read from `--config`, else `$VETRINA_CONFIG`, else `/co
 
 ### Posters
 
-The `posters` job gives each movie and series a small pool of alternative posters from Jellyfin's own artwork providers and moves a few titles to their next poster on every run. Before a title is changed for the first time its original poster is saved in `posters/originals`, about 1 MB per title, and nothing is changed unless that copy is on disk. Locked titles, titles without a poster and titles carrying `skip_tag` are never changed, and a title whose posters exist only in languages outside `languages` is skipped. A poster someone changes by hand is kept: vetrina notices, reports it and starts that title's cooldown again.
+The `posters` job gives each movie and series a small pool of alternative posters from Jellyfin's own artwork providers and moves a few titles to their next poster on every run. Before a title is changed for the first time its original poster is saved in `posters/originals`, about 1 MB per title, and nothing is changed unless that copy is on disk. Locked titles, titles without a poster and titles carrying `skip_tag` are never changed, and a title whose posters exist only in languages outside `languages` is skipped. A poster someone changes by hand is kept for good: on its next run vetrina reports it once as `keep`, never rotates that title again and deletes its saved original, since the hand-picked poster is now the one to keep. A title whose change fails waits a full cooldown before vetrina tries it again. A title that disappears from the server is forgotten, with its saved original, only after it has been missing on every run for 30 days; if it comes back in the meantime nothing is lost. A dry-run downloads the current poster of each title it would change, to report only changes a live run could make.
 
-`vetrina once posters.restore` puts every saved original back and forgets those titles. Disable `posters` first, or the next run starts rotating again.
+`vetrina once posters.restore` puts every saved original back, except where the poster was changed by hand since vetrina last changed it (left as it is and reported as `keep`), then forgets every title, kept ones included. If `posters/state.json` is missing or unreadable it still restores, but cannot tell which posters were changed by hand and restores them all. Disable `posters` first, or the next run starts rotating again.
 
 ### Seasons
 
@@ -83,13 +83,13 @@ Each season has a `key` (lowercase letters, digits and dashes, unique), a `name`
 
 | Key | Meaning |
 | --- | --- |
-| `window` | `MM-DD..MM-DD`, both days included, may wrap the new year (`12-01..01-06`); either end may instead be relative to Easter Sunday (`easter-14..easter+1`, at most 180 days away); a season without a window is never active |
+| `window` | `MM-DD..MM-DD`, both days included, only a window of two fixed dates may wrap the new year (`12-01..01-06`); either end may instead be relative to Easter Sunday (`easter-14..easter+1`, at most 180 days away), and such a window that would start after it ends in some year stays closed that year; a season without a window is never active |
 | `lists` | MDBList lists by id (`8113`) or `user/slug` (`"hdlists/christmas-movies"`), matched by IMDb or TMDB id |
 | `tags` | item tags, matched case-insensitively |
 | `include` | titles that always belong, matched case-insensitively against the title or original title, optionally with the year: `"Home Alone (1990)"` |
 | `exclude` | titles that never belong, same form; wins over every source |
 
-Titles the curator classified into the season with at least `min_confidence` belong too. The collection is created when the season opens, kept in step with its sources and deleted when the season closes or drops below `min_items`; renaming a season replaces its collection, and a collection someone else created with the same name is left alone and reported. A failing source never shrinks a collection: a list that cannot be fetched falls back to its last cached copy, and a season with a source that has no usable data at all is left exactly as it is for that run. Lists are cached in `seasons/lists.json`, also in dry-run, and fetched again only after `list_cache_hours`, at one request per 1000 titles.
+Titles the curator classified into the season with at least `min_confidence` belong too. The collection is created when the season opens, kept in step with its sources and deleted when the season closes or drops below `min_items`; renaming a season replaces its collection, and a collection someone else created with the same name is left alone and reported. A failing source never shrinks a collection: a list that cannot be fetched, or comes back without any titles, falls back to its last cached copy, and a season with a source that has no usable data at all is left exactly as it is for that run. Lists are cached in `seasons/lists.json`, also in dry-run, and fetched again only after `list_cache_hours`, at one request per 1000 titles.
 
 ```toml
 [[seasons.season]]
@@ -112,11 +112,11 @@ tags = ["easter", "easter bunny"]
 
 ### Curator
 
-The curator asks a language model for judgement and is off until `base_url` and `model` are set. It speaks the OpenAI Chat Completions format and nothing else, so any compatible server works. Only the title, original title, year, kind, genres and a shortened overview are sent to the model; never ids, paths, tags, users or watch data. Answers are requested as strict JSON, falling back to plain JSON mode and then to a plain prompt on servers that do not support it, and are checked locally: the model can only ever refer to titles it was shown.
+The curator asks a language model for judgement. It is off by default and needs `base_url` and `model`. It speaks the OpenAI Chat Completions format and nothing else, so any compatible server works. Only the title, original title, year, kind, genres and a shortened overview are sent to the model; never ids, paths, tags, users or watch data. Answers are requested as strict JSON, falling back to plain JSON mode and then to a plain prompt on servers that do not support it, and are checked locally: the model can only ever refer to titles it was shown.
 
-`curator.classify` judges how well each title fits each configured season and writes `verdicts.json`, which the seasons module reads. Answers are cached per title and asked again only when the title's metadata, the seasons, the model or the prompt change; a large library is worked through over several runs, `max_requests` at a time. A dry-run still asks the model and caches the answers, but does not write `verdicts.json`.
+`curator.classify` judges how well each title fits each configured season and writes `verdicts.json`, which the seasons module reads. Answers are cached per title and asked again only when the title's metadata, the seasons, the model or the prompt change; a large library is worked through over several runs, `max_requests` at a time. If its cache or `verdicts.json` cannot be read, the job stops and names the file to delete; titles whose cached answer was lost keep their previous verdicts until they are asked again, so a lost cache never shrinks a season. A dry-run still asks the model and caches the answers, but does not write `verdicts.json`.
 
-`curator.shelves` asks for `shelf_count` themed shelves, creates them as collections and only then deletes last week's. When the model fails or returns nothing usable, the current shelves stay.
+`curator.shelves` asks for `shelf_count` themed shelves, creates them as collections first and then retires only as many of the oldest shelves as needed to stay at `shelf_count`, never more than it just created, so a week with fewer usable shelves keeps some of the older ones. When the model fails or returns nothing usable, the current shelves stay. Shelf names never contain `" < > | : * ? \ /`.
 
 ### Secrets
 
