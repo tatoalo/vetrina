@@ -93,6 +93,11 @@ impl FromStr for Window {
         {
             return Err(format!("invalid window `{text}`: it ends before it starts"));
         }
+        if (2000..2400).all(|year| window.dates(year).is_none()) {
+            return Err(format!(
+                "invalid window `{text}`: it starts after it ends whatever the date of Easter, so it never opens"
+            ));
+        }
         Ok(window)
     }
 }
@@ -205,7 +210,6 @@ mod tests {
             ("easter..04-10", date(2027, 4, 11), false),
             ("easter..04-10", date(2038, 4, 25), false),
             ("easter..04-10", date(2038, 12, 1), false),
-            ("12-26..easter-47", date(2027, 1, 15), false),
             ("easter-120..easter-100", date(2026, 11, 28), true),
             ("02-29..03-01", date(2027, 2, 28), true),
             ("02-29..03-01", date(2028, 2, 28), false),
@@ -230,6 +234,8 @@ mod tests {
             "easter+1..easter-1",
             "easter14..easter+15",
             "easter-400..easter",
+            "12-26..easter-47",
+            "easter+30..04-01",
             "christmas..01-06",
         ] {
             assert!(text.parse::<Window>().is_err(), "{text}");
