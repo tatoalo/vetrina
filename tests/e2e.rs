@@ -194,7 +194,7 @@ async fn collection_round_trip() {
         .take(2)
         .collect();
     assert_eq!(movies.len(), 2);
-    let name = format!("vetrina e2e {}", std::process::id());
+    let name = format!("vetrina-test-foundation-{}", std::process::id());
     let id = client
         .create_collection(&name, &movies[..1])
         .await
@@ -231,6 +231,33 @@ async fn exercise_collection(
     );
     if initial != HashSet::from([movies[0]]) {
         return Err(format!("unexpected initial members {initial:?}"));
+    }
+    let mut scan = client.scan(&[ItemKind::Movie]);
+    let mut scanned = Vec::new();
+    while let Some(item) = scan.next().await.map_err(|e| e.to_string())? {
+        scanned.push(item);
+    }
+    if let Some(other) = scanned.iter().find(|item| item.kind != ItemKind::Movie) {
+        return Err(format!(
+            "a movie scan yielded the {} {}",
+            other.kind, other.name
+        ));
+    }
+    if !scanned.iter().any(|item| item.id == movies[0]) {
+        return Err("a movie inside a collection is missing from the scan".into());
+    }
+    let mut counted = 0;
+    for library in client.libraries() {
+        counted += client
+            .count(library, &[ItemKind::Movie])
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if usize::try_from(counted).ok() != Some(scanned.len()) {
+        return Err(format!(
+            "count reports {counted} movies but the scan found {}",
+            scanned.len()
+        ));
     }
     client
         .add_to_collection(id, &movies[1..])
