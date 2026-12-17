@@ -6,7 +6,7 @@ mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -20,9 +20,10 @@ use crate::report::{Change, Report, describe};
 
 pub use config::Config;
 use pool::{Pool, Poster, Rules};
-use store::{Entry, Pools, Rotation, Store};
+use store::{Pools, Rotation, Store};
 
 const LOOKUP_BATCH: usize = 100;
+const MISSING_DAYS: i64 = 30;
 
 pub fn jobs(config: &Config) -> Vec<JobSpec> {
     vec![
@@ -98,8 +99,17 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
         tz: ctx.timezone().clone(),
     };
 
-    forget_missing(ctx, &store, &mut rotation, &titles, &mut report).await?;
-    let (due, noticed) = plan(
+    track_missing(
+        ctx,
+        &store,
+        &mut rotation,
+        &titles,
+        &calendar,
+        now,
+        &mut report,
+    )
+    .await?;
+    let (due, kept, noticed) = plan(
         &titles,
         &mut rotation,
         &calendar,
@@ -109,6 +119,9 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
     );
     if noticed {
         store.save_rotation(&rotation)?;
+    }
+    for id in kept {
+        store.remove_original(id)?;
     }
 
     let budget = usize::try_from(config.max_per_run).unwrap_or(usize::MAX);
@@ -144,6 +157,14 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
                         title.label,
                         describe(&error)
                     ));
+                    rotation
+                        .items
+                        .entry(title.id)
+                        .or_default()
+                        .fail(now, title.tag.clone());
+                    if !saved(&store, &rotation, &mut report) {
+                        break;
+                    }
                     continue;
                 }
             }
@@ -154,32 +175,29 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
         let current = rotation
             .items
             .get(&title.id)
-            .map(|entry| entry.url.as_str());
+            .and_then(|entry| entry.url.as_deref());
         let Some(poster) = pool.next(current) else {
             report.skip();
             continue;
         };
         attempts += 1;
-        let tag = match apply(ctx, &store, title, poster).await {
-            Ok(tag) => tag,
-            Err(error) => {
-                report.error(format_args!("{}: {error:#}", title.label));
-                continue;
+        let outcome = apply(ctx, &store, title, poster).await;
+        let entry = rotation.items.entry(title.id).or_default();
+        match outcome {
+            Ok(tag) => {
+                report.change(
+                    Change::new("rotate", title.label.clone())
+                        .item(title.id)
+                        .detail(poster.describe()),
+                );
+                entry.rotated(now, tag, poster.url.clone());
             }
-        };
-        report.change(
-            Change::new("rotate", title.label.clone())
-                .item(title.id)
-                .detail(poster.describe()),
-        );
-        let entry = Entry {
-            changed: now,
-            tag,
-            url: poster.url.clone(),
-        };
-        rotation.items.insert(title.id, entry);
-        if let Err(error) = store.save_rotation(&rotation) {
-            report.error(format_args!("cannot save the rotation state: {error}"));
+            Err(failure) => {
+                report.error(format_args!("{}: {:#}", title.label, failure.error));
+                entry.fail(now, title.tag.clone().filter(|_| !failure.sent));
+            }
+        }
+        if !saved(&store, &rotation, &mut report) {
             break;
         }
     }
@@ -220,39 +238,50 @@ fn plan(
     now: Timestamp,
     cooldown_days: u32,
     report: &mut Report,
-) -> (Vec<usize>, bool) {
+) -> (Vec<usize>, Vec<ItemId>, bool) {
     let mut due: Vec<(Option<Timestamp>, u64, usize)> = Vec::new();
+    let mut kept = Vec::new();
     let mut noticed = false;
     for (index, title) in titles.iter().enumerate() {
         let Some(tag) = title.tag.as_deref().filter(|_| !title.held) else {
             report.skip();
             continue;
         };
-        match rotation.items.get_mut(&title.id) {
-            None => due.push((None, spread(title.id), index)),
-            Some(entry) if entry.tag.as_deref().is_some_and(|known| known != tag) => {
-                entry.tag = Some(tag.to_owned());
-                entry.changed = now;
-                noticed = true;
-                report.change(
-                    Change::new("keep", title.label.clone())
-                        .item(title.id)
-                        .detail("changed outside vetrina, cooldown restarted"),
-                );
-            }
-            Some(entry) => {
-                if entry.tag.is_none() {
-                    entry.tag = Some(tag.to_owned());
-                    noticed = true;
-                }
-                if calendar.days_since(entry.changed) >= i64::from(cooldown_days) {
-                    due.push((Some(entry.changed), spread(title.id), index));
-                }
-            }
+        let Some(entry) = rotation.items.get_mut(&title.id) else {
+            due.push((None, spread(title.id), index));
+            continue;
+        };
+        if entry.kept.is_some() {
+            report.skip();
+            continue;
+        }
+        if entry.tag.as_deref().is_some_and(|known| known != tag) {
+            entry.tag = Some(tag.to_owned());
+            entry.kept = Some(now);
+            kept.push(title.id);
+            report.change(
+                Change::new("keep", title.label.clone())
+                    .item(title.id)
+                    .detail("changed outside vetrina, no longer rotated"),
+            );
+            continue;
+        }
+        if entry.tag.is_none() {
+            entry.tag = Some(tag.to_owned());
+            noticed = true;
+        }
+        let last = entry.last_try();
+        if last.is_none_or(|last| calendar.days_since(last) >= i64::from(cooldown_days)) {
+            due.push((last, spread(title.id), index));
         }
     }
     due.sort_unstable();
-    (due.into_iter().map(|(.., index)| index).collect(), noticed)
+    noticed |= !kept.is_empty();
+    (
+        due.into_iter().map(|(.., index)| index).collect(),
+        kept,
+        noticed,
+    )
 }
 
 fn spread(id: ItemId) -> u64 {
@@ -263,23 +292,35 @@ fn spread(id: ItemId) -> u64 {
         })
 }
 
+fn saved(store: &Store<'_>, rotation: &Rotation, report: &mut Report) -> bool {
+    store
+        .save_rotation(rotation)
+        .map_err(|error| report.error(format_args!("cannot save the rotation state: {error}")))
+        .is_ok()
+}
+
+struct Failure {
+    error: anyhow::Error,
+    sent: bool,
+}
+
 async fn apply(
     ctx: &Context,
     store: &Store<'_>,
     title: &Title,
     poster: &Poster,
-) -> anyhow::Result<Option<String>> {
+) -> Result<Option<String>, Failure> {
     let jellyfin = ctx.jellyfin();
-    if !ctx.dry_run() && !store.has_original(title.id)? {
-        let original = jellyfin
-            .image(title.id, ImageType::Primary)
-            .await?
-            .ok_or_else(|| anyhow!("the current poster is gone"))?;
-        store.save_original(title.id, &restorable(original)?)?;
-    }
+    keep_original(ctx, store, title)
+        .await
+        .map_err(|error| Failure { error, sent: false })?;
     jellyfin
         .download_remote_image(title.id, ImageType::Primary, &poster.url)
-        .await?;
+        .await
+        .map_err(|error| Failure {
+            error: anyhow::Error::new(error).context("cannot set the new poster"),
+            sent: true,
+        })?;
     if ctx.dry_run() {
         return Ok(None);
     }
@@ -290,6 +331,21 @@ async fn apply(
             Ok(None)
         }
     }
+}
+
+async fn keep_original(ctx: &Context, store: &Store<'_>, title: &Title) -> anyhow::Result<()> {
+    if store.has_original(title.id)? {
+        return Ok(());
+    }
+    let original = ctx
+        .jellyfin()
+        .image(title.id, ImageType::Primary)
+        .await
+        .context("cannot read the current poster, so it is left alone")?
+        .ok_or_else(|| anyhow!("the current poster is not on the server, so it is left alone"))?;
+    store
+        .save_original(title.id, &restorable(original)?)
+        .context("cannot save the current poster, so it is left alone")
 }
 
 fn restorable(image: Image) -> anyhow::Result<Image> {
@@ -303,11 +359,13 @@ fn restorable(image: Image) -> anyhow::Result<Image> {
     Ok(image)
 }
 
-async fn forget_missing(
+async fn track_missing(
     ctx: &Context,
     store: &Store<'_>,
     rotation: &mut Rotation,
     titles: &[Title],
+    calendar: &Calendar,
+    now: Timestamp,
     report: &mut Report,
 ) -> anyhow::Result<()> {
     let mut tracked: Vec<ItemId> = rotation.items.keys().copied().collect();
@@ -320,40 +378,62 @@ async fn forget_missing(
         .copied()
         .filter(|id| !scanned.contains(id))
         .collect();
-    if unseen.is_empty() {
-        return Ok(());
-    }
-    let existing = match existing(ctx, &unseen).await {
-        Ok(existing) => existing,
-        Err(error) => {
-            report.error(format_args!(
-                "cannot check which titles still exist: {}",
-                describe(&error)
-            ));
-            return Ok(());
-        }
+    let existing = if unseen.is_empty() {
+        Some(HashSet::new())
+    } else {
+        existing(ctx, &unseen)
+            .await
+            .map_err(|error| {
+                report.error(format_args!(
+                    "cannot check which titles still exist: {}",
+                    describe(&error)
+                ));
+            })
+            .ok()
     };
-    let gone: Vec<ItemId> = unseen
-        .into_iter()
-        .filter(|id| !existing.contains(id))
-        .collect();
-    if gone.is_empty() {
-        return Ok(());
+    let mut noticed = false;
+    let mut absent = 0;
+    let mut forget = Vec::new();
+    for id in &tracked {
+        let present = match &existing {
+            _ if scanned.contains(id) => true,
+            Some(existing) => existing.contains(id),
+            None => continue,
+        };
+        if present {
+            if let Some(entry) = rotation.items.get_mut(id)
+                && entry.missing.take().is_some()
+            {
+                noticed = true;
+            }
+            continue;
+        }
+        absent += 1;
+        let entry = rotation.items.entry(*id).or_default();
+        let since = *entry.missing.get_or_insert_with(|| {
+            noticed = true;
+            info!(item = %id, "a title vetrina tracks is not on the server; it is forgotten after {MISSING_DAYS} days");
+            now
+        });
+        if calendar.days_since(since) >= MISSING_DAYS {
+            forget.push(*id);
+        }
     }
-    if gone.len() == tracked.len() && tracked.len() > 1 {
+    if absent == tracked.len() && absent > 1 {
         report.error(format_args!(
-            "none of the {} titles vetrina changed exist on this server; keeping their saved originals in case this is the wrong server",
-            tracked.len()
+            "none of the {absent} titles vetrina tracks exist on this server; keeping their saved originals in case this is the wrong server"
         ));
-        return Ok(());
+        forget.clear();
     }
-    for id in &gone {
+    for id in &forget {
         rotation.items.remove(id);
     }
-    store.save_rotation(rotation)?;
-    for id in &gone {
+    if noticed || !forget.is_empty() {
+        store.save_rotation(rotation)?;
+    }
+    for id in &forget {
         store.remove_original(*id)?;
-        info!(item = %id, dry_run = ctx.dry_run(), "forgetting a title that is no longer on the server");
+        info!(item = %id, dry_run = ctx.dry_run(), "forgetting a title that has been missing from the server for {MISSING_DAYS} days");
     }
     Ok(())
 }
@@ -387,43 +467,78 @@ async fn existing(ctx: &Context, ids: &[ItemId]) -> Result<HashSet<ItemId>, jell
 async fn restore(ctx: &Context) -> anyhow::Result<Report> {
     let mut report = ctx.report();
     let store = Store::new(ctx.state(), !ctx.dry_run());
-    let mut rotation = store.rotation()?;
+    let mut rotation = store.rotation().unwrap_or_else(|error| {
+        warn!(%error, "the rotation state is unreadable; restoring every saved original without checking for posters changed by hand");
+        Rotation::default()
+    });
     let ids = store.original_ids()?;
-    let labels = labels(ctx, &ids).await;
+    let current: HashMap<ItemId, LibraryItem> = ctx
+        .jellyfin()
+        .library_items(&ids)
+        .await
+        .context("cannot look up the titles with a saved original")?
+        .into_iter()
+        .map(|item| (item.id, item))
+        .collect();
     for &id in &ids {
         if ctx.cancelled() {
             break;
         }
-        let label = labels.get(&id).cloned().unwrap_or_else(|| id.to_string());
-        let image = match store.load_original(id) {
-            Ok(Some(image)) => image,
-            Ok(None) => continue,
-            Err(error) => {
-                report.error(format_args!("{label}: {error}"));
+        let Some(item) = current.get(&id) else {
+            report.error(format_args!(
+                "{id}: not found in the allowed libraries; its saved original is kept"
+            ));
+            continue;
+        };
+        let label = item.label();
+        let tag = item.image_tag(ImageType::Primary);
+        let by_hand = rotation.items.get(&id).is_some_and(|entry| {
+            entry.kept.is_some() || entry.tag.as_deref().is_some_and(|known| Some(known) != tag)
+        });
+        if by_hand {
+            report.change(
+                Change::new("keep", label)
+                    .item(id)
+                    .detail("changed outside vetrina, left as it is"),
+            );
+        } else {
+            let image = match store.load_original(id) {
+                Ok(Some(image)) => image,
+                Ok(None) => continue,
+                Err(error) => {
+                    report.error(format_args!("{label}: {error}"));
+                    continue;
+                }
+            };
+            if let Err(error) = ctx
+                .jellyfin()
+                .upload_image(id, ImageType::Primary, &image)
+                .await
+            {
+                report.error(format_args!("{label}: {}", describe(&error)));
                 continue;
             }
-        };
-        if let Err(error) = ctx
-            .jellyfin()
-            .upload_image(id, ImageType::Primary, &image)
-            .await
-        {
-            report.error(format_args!("{label}: {}", describe(&error)));
-            continue;
+            report.change(Change::new("restore", label).item(id).detail(format!(
+                "{}, {} KiB",
+                image.content_type,
+                image.bytes.len().div_ceil(1024)
+            )));
         }
-        report.change(Change::new("restore", label).item(id).detail(format!(
-            "{}, {} KiB",
-            image.content_type,
-            image.bytes.len().div_ceil(1024)
-        )));
         rotation.items.remove(&id);
         if let Err(error) = store
             .save_rotation(&rotation)
             .and_then(|()| store.remove_original(id))
         {
             report.error(format_args!("cannot update the rotation state: {error}"));
-            break;
+            return Ok(report);
         }
+    }
+    let tracked = rotation.items.len();
+    rotation.items.retain(|id, entry| {
+        ids.binary_search(id).is_ok() || (entry.changed.is_some() && entry.kept.is_none())
+    });
+    if rotation.items.len() != tracked {
+        store.save_rotation(&rotation)?;
     }
     for id in rotation.items.keys() {
         if ids.binary_search(id).is_err() {
@@ -433,17 +548,4 @@ async fn restore(ctx: &Context) -> anyhow::Result<Report> {
         }
     }
     Ok(report)
-}
-
-async fn labels(ctx: &Context, ids: &[ItemId]) -> HashMap<ItemId, String> {
-    match ctx.jellyfin().library_items(ids).await {
-        Ok(items) => items
-            .into_iter()
-            .map(|item| (item.id, item.label()))
-            .collect(),
-        Err(error) => {
-            warn!(error = %describe(&error), "cannot look up title names");
-            HashMap::new()
-        }
-    }
 }
