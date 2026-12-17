@@ -19,7 +19,7 @@ health                       exit 0 when the daemon heartbeat is fresh
 
 `once <job>` runs a job even when its module is disabled, which is the way to try a module before enabling it. `once all` runs only enabled jobs that have a schedule. Manual jobs have no schedule, show up as `manual` in `jobs`, and run only through `once <job>`. `--dry-run` forces dry-run for that invocation; `dry_run = true` in the config forces it everywhere.
 
-Jobs: `posters`, `seasons`, `curator.classify`, `curator.shelves`. Jobs never overlap: the daemon runs them one at a time, and `once` refuses to start while another job holds the state directory.
+Jobs: `posters`, `seasons`, `curator.classify`, `curator.shelves`, and the manual job `posters.restore`. Jobs never overlap: the daemon runs them one at a time, and `once` refuses to start while another job holds the state directory.
 
 ## Configuration
 
@@ -39,6 +39,13 @@ The config file is TOML, read from `--config`, else `$VETRINA_CONFIG`, else `/co
 | `http.retries` | `3` | retries on 429, 5xx and network errors, with jittered exponential backoff |
 | `posters.enabled` | `false` | enable poster rotation |
 | `posters.schedule` | `30 4 * * *` | cron expression, five fields, in `timezone` |
+| `posters.cooldown_days` | `7` | calendar days before the same title is changed again (1 to 3650) |
+| `posters.max_per_run` | `25` | most titles changed, and most artwork lookups, per run (1 to 1000) |
+| `posters.pool_size` | `8` | candidate posters kept per title (2 to 50) |
+| `posters.pool_refresh_days` | `30` | age in days after which a title's candidates are fetched again (1 to 3650) |
+| `posters.languages` | `["en", ""]` | poster languages in order of preference, as two or three letter codes; `""` means textless |
+| `posters.min_width` | `600` | narrowest poster accepted, in pixels (0 to 10000); posters of unknown width are dropped |
+| `posters.skip_tag` | `vetrina-skip` | titles carrying this Jellyfin tag are never changed; `""` turns it off |
 | `seasons.enabled` | `false` | enable seasonal collections |
 | `seasons.schedule` | `0 5 * * *` | cron expression |
 | `seasons.min_confidence` | `0.7` | lowest classifier confidence that puts a title into a season (0 to 1) |
@@ -46,8 +53,31 @@ The config file is TOML, read from `--config`, else `$VETRINA_CONFIG`, else `/co
 | `seasons.list_cache_hours` | `24` | how long a fetched MDBList list is reused before it is fetched again |
 | `seasons.season` | none | the seasons, as `[[seasons.season]]` tables, see below |
 | `curator.enabled` | `false` | enable the LLM curator |
+| `curator.classify_enabled` | `true` | schedule `curator.classify`; when false it runs only through `once` |
 | `curator.classify_schedule` | `0 3 * * *` | when titles are classified into seasons |
+| `curator.shelves_enabled` | `true` | schedule `curator.shelves`; when false it runs only through `once` |
 | `curator.shelves_schedule` | `30 5 * * 1` | when weekly shelves are rebuilt |
+| `curator.base_url` | required | root of an OpenAI compatible API, for example `https://openrouter.ai/api/v1` or `http://ollama:11434/v1`; `/chat/completions` is appended |
+| `curator.model` | required | model name sent to that API |
+| `curator.timeout_secs` | `120` | timeout of one model request (1 to 3600) |
+| `curator.max_tokens` | unset | sent only when set (16 to 1000000) |
+| `curator.temperature` | unset | sent only when set (0 to 2) |
+| `curator.max_requests` | `20` | hard cap on model requests per job run, retries of a malformed answer included (1 to 1000) |
+| `curator.classify_batch_size` | `25` | titles per classify request (1 to 200) |
+| `curator.shelf_count` | `4` | shelves built each week (1 to 12) |
+| `curator.shelf_min_titles` | `6` | shelves with fewer valid titles are dropped (1 to 100) |
+| `curator.shelf_max_titles` | `20` | longer shelves are cut (`shelf_min_titles` to 100) |
+| `curator.shelf_prefix` | `""` | prepended to every shelf's collection name (at most 40 characters) |
+| `curator.shelf_language` | `English` | language of the shelf names |
+| `curator.shelf_catalogue_limit` | `600` | above this many titles, a sample that changes weekly is sent instead of the whole catalogue (up to 5000) |
+
+### Posters
+
+The `posters` job gives each movie and series a small pool of alternative posters from Jellyfin's own artwork providers and moves a few titles to their next poster on every run. Before a title is changed for the first time its original poster is saved in `posters/originals`, about 1 MB per title, and nothing is changed unless that copy is on disk. Locked titles, titles without a poster and titles carrying `skip_tag` are never changed, and a title whose posters exist only in languages outside `languages` is skipped. A poster someone changes by hand is kept: vetrina notices, reports it and starts that title's cooldown again.
+
+`vetrina once posters.restore` puts every saved original back and forgets those titles. Disable `posters` first, or the next run starts rotating again.
+
+### Seasons
 
 Each season has a `key` (lowercase letters, digits and dashes, unique), a `name` (the collection name people see) and an optional `hint` describing what belongs in it, which the curator hands to its classifier. The `seasons` job keeps one collection per season: it exists while today, in `timezone`, falls inside the season's `window`, and holds the movies and series of the allow-listed libraries that match any of the season's sources.
 
@@ -79,6 +109,16 @@ hint = "Easter and spring films: bunnies, egg hunts, Holy Week, Passover"
 window = "easter-14..easter+1"
 tags = ["easter", "easter bunny"]
 ```
+
+### Curator
+
+The curator asks a language model for judgement and is off until `base_url` and `model` are set. It speaks the OpenAI Chat Completions format and nothing else, so any compatible server works. Only the title, original title, year, kind, genres and a shortened overview are sent to the model; never ids, paths, tags, users or watch data. Answers are requested as strict JSON, falling back to plain JSON mode and then to a plain prompt on servers that do not support it, and are checked locally: the model can only ever refer to titles it was shown.
+
+`curator.classify` judges how well each title fits each configured season and writes `verdicts.json`, which the seasons module reads. Answers are cached per title and asked again only when the title's metadata, the seasons, the model or the prompt change; a large library is worked through over several runs, `max_requests` at a time. A dry-run still asks the model and caches the answers, but does not write `verdicts.json`.
+
+`curator.shelves` asks for `shelf_count` themed shelves, creates them as collections and only then deletes last week's. When the model fails or returns nothing usable, the current shelves stay.
+
+### Secrets
 
 Secrets come only from the environment and are never printed:
 
@@ -124,6 +164,6 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The end-to-end tests in `tests/e2e.rs` run against a real, disposable Jellyfin 12 server and are skipped unless `VETRINA_E2E_JELLYFIN_URL` and `VETRINA_E2E_JELLYFIN_API_KEY` are set; `VETRINA_E2E_LIBRARIES` (default `Movies,Shows`) names the libraries to allow-list. They create and delete a collection and swap one poster and restore it, so never point them at a server you care about.
+The end-to-end tests in `tests/e2e*.rs` run against a real, disposable Jellyfin 12 server and are skipped unless `VETRINA_E2E_JELLYFIN_URL` and `VETRINA_E2E_JELLYFIN_API_KEY` are set; `VETRINA_E2E_LIBRARIES` (default `Movies,Shows`) names the libraries to allow-list. The seasons test also needs `VETRINA_E2E_MDBLIST_API_KEY`, and the curator tests bring their own mock model. They create and delete collections and swap posters and restore them, so never point them at a server you care about.
 
 Merges to `main` that touch the code are released automatically as `vYYYY.MM.DD` (with `.1`, `.2` for later releases on the same day) and pushed to `ghcr.io/tatoalo/vetrina` with the same version and `latest`.

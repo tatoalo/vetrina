@@ -16,6 +16,13 @@ retries = 3
 [posters]
 enabled = false
 schedule = "30 4 * * *"
+cooldown_days = 7
+max_per_run = 25
+pool_size = 8
+pool_refresh_days = 30
+languages = ["en", ""]
+min_width = 600
+skip_tag = "vetrina-skip"
 
 [seasons]
 enabled = false
@@ -43,5 +50,18 @@ tags = ["easter", "easter bunny"]
 
 [curator]
 enabled = false
+classify_enabled = true
 classify_schedule = "0 3 * * *"
+shelves_enabled = true
 shelves_schedule = "30 5 * * 1"
+base_url = "https://openrouter.ai/api/v1"
+model = "google/gemini-2.5-flash"
+timeout_secs = 120
+max_requests = 20
+classify_batch_size = 25
+shelf_count = 4
+shelf_min_titles = 6
+shelf_max_titles = 20
+shelf_prefix = ""
+shelf_language = "English"
+shelf_catalogue_limit = 600
