@@ -248,17 +248,18 @@ impl<'a> Run<'a> {
         let min_items = self.config.min_items.get();
         let enough = members.len() >= min_items;
         if let Some(recorded) = self.recorded.get(&season.key).cloned() {
-            if !self.existing.iter().any(|c| c.id == recorded.id) {
-                info!(season = %season.key, id = %recorded.id, "the season's collection is gone");
-                if let Err(error) = self.ctx.jellyfin().delete_collection(recorded.id).await {
-                    self.report.error(format_args!(
-                        "season {}: cannot forget the vanished collection \"{}\": {}",
-                        season.key,
-                        recorded.name,
-                        describe(&error)
-                    ));
-                    return Ok(());
-                }
+            let owned = self
+                .existing
+                .iter()
+                .find(|c| c.id == recorded.id)
+                .map(|c| c.owned);
+            if owned != Some(true) {
+                let state = if owned.is_some() {
+                    "now belongs to someone else"
+                } else {
+                    "is gone"
+                };
+                info!(season = %season.key, id = %recorded.id, "the season's collection {state}");
                 self.forget(&season.key)?;
             } else if recorded.name != name {
                 if self
@@ -393,6 +394,14 @@ impl<'a> Run<'a> {
                         .detail(format!("season {key}, {reason}")),
                 );
                 self.existing.retain(|c| c.id != recorded.id);
+                self.forget(key)?;
+                Ok(true)
+            }
+            Err(Error::Refused(refusal)) => {
+                self.report.error(format_args!(
+                    "season {key}: leaving the collection \"{}\" alone: {refusal}",
+                    recorded.name
+                ));
                 self.forget(key)?;
                 Ok(true)
             }

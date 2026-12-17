@@ -44,8 +44,6 @@ async fn a_failing_list_leaves_the_collection_untouched() {
     let jellyfin = MockServer::start(fake_jellyfin()).await;
     let mdblist = MockServer::start(|_| Reply::status(503)).await;
     let dir = TempDir::new();
-    let owned = json!({ "collections": [NEW_BOXSET] }).to_string();
-    std::fs::write(dir.path().join(".owned-collections.json"), owned).expect("owned");
     let recorded = json!({ "christmas": { "id": NEW_BOXSET, "name": "Ours" } }).to_string();
     std::fs::create_dir_all(dir.path().join("seasons")).expect("seasons dir");
     std::fs::write(dir.path().join("seasons/collections.json"), &recorded).expect("record");
