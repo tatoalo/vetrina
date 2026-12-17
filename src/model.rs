@@ -239,6 +239,7 @@ pub struct LibraryItem {
     pub overview: Option<String>,
     pub provider_ids: ProviderIds,
     pub image_tags: BTreeMap<ImageType, String>,
+    pub blur_hashes: BTreeMap<ImageType, String>,
     pub backdrop_tags: Vec<String>,
     pub locked: bool,
     pub library: Arc<str>,
@@ -262,6 +263,10 @@ impl LibraryItem {
 
     pub fn image_tag(&self, kind: ImageType) -> Option<&str> {
         self.image_tags.get(&kind).map(String::as_str)
+    }
+
+    pub fn blur_hash(&self, kind: ImageType) -> Option<&str> {
+        self.blur_hashes.get(&kind).map(String::as_str)
     }
 }
 

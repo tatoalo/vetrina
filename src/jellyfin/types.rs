@@ -203,6 +203,8 @@ pub struct Item {
     pub provider_ids: ProviderIds,
     #[serde(default, deserialize_with = "image_tags")]
     pub image_tags: BTreeMap<ImageType, String>,
+    #[serde(default, deserialize_with = "blur_hashes")]
+    pub image_blur_hashes: BTreeMap<ImageType, BTreeMap<String, String>>,
     #[serde(default, deserialize_with = "nullable")]
     pub backdrop_image_tags: Vec<String>,
     #[serde(default)]
@@ -220,7 +222,20 @@ pub struct Item {
 }
 
 impl Item {
+    pub fn blur_hash(&self, kind: ImageType) -> Option<&str> {
+        let tag = self.image_tags.get(&kind)?;
+        self.image_blur_hashes
+            .get(&kind)?
+            .get(tag)
+            .map(String::as_str)
+    }
+
     pub fn into_library_item(self, library: Arc<str>) -> LibraryItem {
+        let blur_hashes = self
+            .image_tags
+            .keys()
+            .filter_map(|&kind| Some((kind, self.blur_hash(kind)?.to_owned())))
+            .collect();
         LibraryItem {
             id: self.id,
             kind: self.kind,
@@ -232,6 +247,7 @@ impl Item {
             overview: self.overview,
             provider_ids: self.provider_ids,
             image_tags: self.image_tags,
+            blur_hashes,
             backdrop_tags: self.backdrop_image_tags,
             locked: self.lock_data.unwrap_or(false),
             library,
@@ -265,6 +281,25 @@ fn image_tags<'de, D: Deserializer<'de>>(
 ) -> Result<BTreeMap<ImageType, String>, D::Error> {
     Ok(string_map(deserializer)?
         .filter_map(|(key, tag)| Some((ImageType::from_name(&key)?, tag)))
+        .collect())
+}
+
+fn blur_hashes<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<ImageType, BTreeMap<String, String>>, D::Error> {
+    type Hashes = BTreeMap<String, Option<String>>;
+    let map: Option<BTreeMap<String, Option<Hashes>>> = Option::deserialize(deserializer)?;
+    Ok(map
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(key, hashes)| {
+            let hashes = hashes
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(tag, hash)| Some((tag, hash?)))
+                .collect();
+            Some((ImageType::from_name(&key)?, hashes))
+        })
         .collect())
 }
 
