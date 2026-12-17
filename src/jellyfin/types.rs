@@ -149,6 +149,19 @@ pub struct ItemSummary {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+pub(crate) struct ImageInfo {
+    #[serde(default, deserialize_with = "nullable")]
+    pub(crate) image_type: String,
+    #[serde(default)]
+    pub(crate) image_index: Option<u32>,
+    #[serde(default)]
+    pub(crate) path: Option<String>,
+    #[serde(default)]
+    pub(crate) size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 pub(crate) struct DirectoryEntry {
     #[serde(default, deserialize_with = "nullable")]
     pub(crate) path: String,

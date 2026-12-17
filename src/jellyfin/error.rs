@@ -1,6 +1,6 @@
 use reqwest::{Method, StatusCode};
 
-use crate::model::{ItemId, ItemKind};
+use crate::model::{ImageType, ItemId, ItemKind};
 use crate::state::StateError;
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +39,15 @@ pub enum Error {
         "Jellyfin removed the collection {id} but its folder {path} stayed on disk, so the next library scan would bring the collection back; remove that folder by hand"
     )]
     Lingering { id: ItemId, path: String },
+    #[error(
+        "Jellyfin returned {received} bytes for the {kind} image of {id}, which is stored as {stored} bytes, so the stored file could not be read unchanged"
+    )]
+    Altered {
+        id: ItemId,
+        kind: ImageType,
+        stored: u64,
+        received: usize,
+    },
     #[error("unsupported request: {0}")]
     Unsupported(&'static str),
     #[error(transparent)]

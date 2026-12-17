@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use reqwest::header::CONTENT_TYPE;
 
-use super::types::RemoteImageResult;
+use super::types::{ImageInfo, RemoteImageResult};
 use super::{Client, Error, Mutation, Query, RemoteImage, Upload};
 use crate::model::{ImageType, ItemId};
 
@@ -60,22 +60,52 @@ impl Client {
     }
 
     pub async fn image(&self, id: ItemId, kind: ImageType) -> Result<Option<Image>, Error> {
-        match self
-            .get_bytes(&format!("/Items/{id}/Images/{kind}"), Query::new())
+        let stored: Vec<ImageInfo> = match self
+            .get_json(&format!("/Items/{id}/Images"), Query::new())
             .await
         {
-            Ok(fetched) => Ok(Some(Image {
-                content_type: fetched
-                    .headers
-                    .get(CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or("image/jpeg")
-                    .to_owned(),
-                bytes: fetched.body,
-            })),
-            Err(error) if error.is_not_found() => Ok(None),
-            Err(error) => Err(error),
+            Ok(stored) => stored,
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(info) = stored
+            .into_iter()
+            .find(|info| info.image_type == kind.as_str() && info.image_index.unwrap_or(0) == 0)
+        else {
+            return Ok(None);
+        };
+        let query = match info.path.as_deref().and_then(stored_format) {
+            Some(format) => Query::new().with("format", format),
+            None => Query::new(),
+        };
+        let fetched = match self
+            .get_bytes(&format!("/Items/{id}/Images/{kind}"), query)
+            .await
+        {
+            Ok(fetched) => fetched,
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if let Some(size) = info
+            .size
+            .filter(|size| u64::try_from(fetched.body.len()).ok() != Some(*size))
+        {
+            return Err(Error::Altered {
+                id,
+                kind,
+                stored: size,
+                received: fetched.body.len(),
+            });
         }
+        Ok(Some(Image {
+            content_type: fetched
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("image/jpeg")
+                .to_owned(),
+            bytes: fetched.body,
+        }))
     }
 
     pub async fn upload_image(
@@ -102,6 +132,19 @@ impl Client {
         )
         .await?;
         Ok(())
+    }
+}
+
+fn stored_format(path: &str) -> Option<&'static str> {
+    let (_, extension) = path.rsplit_once('.')?;
+    match extension.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => Some("Jpg"),
+        "png" => Some("Png"),
+        "gif" => Some("Gif"),
+        "webp" => Some("Webp"),
+        "bmp" => Some("Bmp"),
+        "svg" => Some("Svg"),
+        _ => None,
     }
 }
 

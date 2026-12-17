@@ -249,6 +249,9 @@ fn respond(request: &Request, fake: &Mutex<Fake>) -> Reply {
             { "Name": "YouTube", "ItemId": YOUTUBE, "CollectionType": "movies", "Locations": ["/media/youtube"] },
         ])),
         ("GET", ["Environment", "DirectoryContents"]) => Reply::json(json!([])),
+        ("GET", ["Items", _, "Images"]) => Reply::json(json!([
+            { "ImageType": "Primary", "Path": "/config/metadata/poster.jpg" },
+        ])),
         ("GET", ["Users"]) => Reply::json(json!([
             { "Id": "50000000000000000000000000000001", "Name": "admin", "Policy": { "IsAdministrator": true } },
         ])),

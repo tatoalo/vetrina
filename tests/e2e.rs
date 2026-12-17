@@ -461,6 +461,12 @@ impl Raw {
     }
 }
 
+const WEBP: &[u8] = &[
+    0x52, 0x49, 0x46, 0x46, 0x22, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c,
+    0x16, 0x00, 0x00, 0x00, 0x2f, 0x03, 0x40, 0x01, 0x00, 0x07, 0xd0, 0xb2, 0xca, 0x34, 0xb3, 0xff,
+    0x01, 0x80, 0x20, 0xfc, 0x6f, 0x9b, 0x88, 0xe8, 0x7f, 0x08,
+];
+
 #[tokio::test]
 async fn image_download_then_restore() {
     let server = require_server!();
@@ -490,21 +496,34 @@ async fn image_download_then_restore() {
         .next()
         .expect("a remote poster");
 
+    let webp = Image {
+        content_type: "image/webp".into(),
+        bytes: WEBP.to_vec().into(),
+    };
     let swapped = async {
+        client
+            .upload_image(movie.id, ImageType::Primary, &webp)
+            .await?;
+        let stored = client.image(movie.id, ImageType::Primary).await?;
         client
             .download_remote_image(movie.id, ImageType::Primary, &candidate.url)
             .await?;
         let item = client.item(movie.id).await?.expect("movie still exists");
         let image = client.image(movie.id, ImageType::Primary).await?;
-        Ok::<_, Error>((item.image_tags.get(&ImageType::Primary).cloned(), image))
+        Ok::<_, Error>((
+            stored,
+            item.image_tags.get(&ImageType::Primary).cloned(),
+            image,
+        ))
     }
     .await;
     let restored = client
         .upload_image(movie.id, ImageType::Primary, &original)
         .await;
-    let (swapped_tag, swapped_image) = swapped.expect("download a remote poster");
+    let (stored, swapped_tag, swapped_image) = swapped.expect("swap the poster");
     restored.expect("restore the original poster");
 
+    assert_eq!(stored, Some(webp), "the stored WebP came back altered");
     assert_ne!(swapped_tag, original_tag);
     assert_ne!(
         swapped_image.map(|image| image.bytes),
