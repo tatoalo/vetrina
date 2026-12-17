@@ -70,6 +70,7 @@ impl Client {
         let items = result
             .items
             .into_iter()
+            .filter(|item| kinds.contains(&item.kind))
             .map(|item| item.into_library_item(library.shared_name()))
             .collect();
         Ok(Page { items, next_start })
@@ -147,6 +148,7 @@ fn library_query(library: &Library, kinds: &[ItemKind]) -> Result<Query, Error> 
     Ok(Query::new()
         .with("parentId", library.id())
         .with("recursive", true)
+        .with("collapseBoxSetItems", false)
         .list("includeItemTypes", kinds.iter().map(|kind| kind.as_str()))
         .with("excludeLocationTypes", "Virtual")
         .with("enableUserData", false))
