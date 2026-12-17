@@ -109,6 +109,12 @@ fn shelf_answers_keep_only_valid_shelves() {
     let none = json!({ "shelves": [{ "name": "Tiny", "titles": [1, 2] }] });
     let problem = shelves::read_answer(&none, 5, &rules).expect_err("no usable shelf");
     assert!(problem.contains("at least 3"), "{problem}");
+
+    assert_eq!(shelves::retire_count(4, 1, 4), 1);
+    assert_eq!(shelves::retire_count(4, 4, 4), 4);
+    assert_eq!(shelves::retire_count(2, 4, 4), 2);
+    assert_eq!(shelves::retire_count(4, 1, 2), 3);
+    assert_eq!(shelves::retire_count(0, 3, 4), 0);
 }
 
 #[test]

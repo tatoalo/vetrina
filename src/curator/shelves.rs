@@ -173,16 +173,23 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
         return Ok(report);
     }
 
+    let mut standing = if ctx.dry_run() {
+        state.current.clone()
+    } else {
+        mem::take(&mut state.current)
+    };
+    standing.sort_by_key(|shelf| shelf.created_at);
+    let retire = retire_count(standing.len(), created.len(), config.shelf_count);
+    let stale: Vec<Shelf> = standing.drain(..retire).collect();
     let previous = if ctx.dry_run() {
-        state
-            .current
-            .iter()
-            .chain(&state.retired)
-            .cloned()
+        stale
+            .into_iter()
+            .chain(state.retired.iter().cloned())
             .collect()
     } else {
-        let previous = mem::replace(&mut state.current, mem::take(&mut state.incoming));
-        state.retired.extend(previous);
+        standing.append(&mut state.incoming);
+        state.current = standing;
+        state.retired.extend(stale);
         for name in created {
             state.history.retain(|old| !old.eq_ignore_ascii_case(&name));
             state.history.push(name);
@@ -219,6 +226,10 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
         ctx.state().save(STATE_FILE, &state)?;
     }
     Ok(report)
+}
+
+pub(super) fn retire_count(standing: usize, created: usize, count: usize) -> usize {
+    standing.min(created.max((standing + created).saturating_sub(count)))
 }
 
 fn sample(items: &[LibraryItem], limit: usize, seed: i64) -> Vec<&LibraryItem> {
