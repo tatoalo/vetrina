@@ -176,6 +176,7 @@ fn item(id: &str, name: &str, kind: &str, root: &str) -> Value {
         "Name": name,
         "Type": kind,
         "Path": format!("{root}/{name}"),
+        "DateCreated": "2026-12-17T11:05:10.0456011Z",
         "ImageTags": { "Primary": "tag" },
     })
 }

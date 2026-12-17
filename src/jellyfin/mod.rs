@@ -7,7 +7,7 @@ mod scan;
 mod tests;
 mod types;
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt::{self, Display};
 use std::io;
 use std::path::PathBuf;
@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
+use jiff::Timestamp;
 use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde::de::DeserializeOwned;
@@ -24,7 +25,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{BaseUrl, JellyfinConfig};
 use crate::http::{Fetched, Http, Retry};
-use crate::model::{CollectionId, ItemId};
+use crate::model::{CollectionId, ItemId, ItemKind};
 use crate::secret::Secret;
 use crate::state::{StateError, StateStore, write_atomic};
 
@@ -312,17 +313,46 @@ impl Client {
             .await
     }
 
-    pub fn owns(&self, id: CollectionId) -> bool {
-        self.inner.owned.contains(id.item_id())
+    pub async fn owns(&self, id: CollectionId) -> Result<bool, Error> {
+        if !self.inner.owned.knows(id.item_id()) {
+            return Ok(false);
+        }
+        Ok(self
+            .item(id.item_id())
+            .await?
+            .is_some_and(|item| self.owns_item(&item)))
+    }
+
+    fn owns_item(&self, item: &Item) -> bool {
+        item.kind == ItemKind::BoxSet && self.inner.owned.matches(item.id, item.date_created)
+    }
+
+    async fn ensure_owned(&self, id: CollectionId) -> Result<(), Error> {
+        if self.is_dry_run() && id.is_placeholder() {
+            return Ok(());
+        }
+        let item_id = id.item_id();
+        match self.item(item_id).await? {
+            Some(item) if self.owns_item(&item) => Ok(()),
+            Some(item) if item.kind == ItemKind::BoxSet => Err(Refusal::NotOwned {
+                id: item_id,
+                name: item.name,
+            }
+            .into()),
+            Some(item) => Err(Refusal::NotACollection {
+                id: item_id,
+                kind: item.kind,
+            }
+            .into()),
+            None => Err(Refusal::Missing { id: item_id }.into()),
+        }
     }
 
     async fn ensure_writable(&self, ids: &[ItemId]) -> Result<(), Error> {
         let pending: Vec<ItemId> = ids
             .iter()
             .copied()
-            .filter(|id| {
-                !(self.inner.owned.contains(*id) || (self.is_dry_run() && id.is_placeholder()))
-            })
+            .filter(|id| !(self.is_dry_run() && id.is_placeholder()))
             .collect();
         for batch in pending.chunks(LOOKUP_BATCH) {
             let found = self.lookup(batch, &[]).await?;
@@ -330,8 +360,9 @@ impl Client {
                 let inside = found
                     .iter()
                     .find(|item| item.id == *id)
-                    .and_then(|item| self.library_of_item(item))
-                    .is_some();
+                    .is_some_and(|item| {
+                        self.library_of_item(item).is_some() || self.owns_item(item)
+                    });
                 if !inside {
                     return Err(Refusal::OutOfScope { id: *id }.into());
                 }
@@ -516,22 +547,35 @@ fn within(path: &str, root: &str) -> bool {
 
 struct Owned {
     path: PathBuf,
-    ids: Mutex<BTreeSet<ItemId>>,
+    created: Mutex<BTreeMap<ItemId, Timestamp>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OwnedEntry {
+    id: ItemId,
+    created: Timestamp,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredEntry {
+    Current(OwnedEntry),
+    Legacy(ItemId),
 }
 
 #[derive(Default, Deserialize)]
 struct OwnedFile {
-    collections: BTreeSet<ItemId>,
+    collections: Vec<StoredEntry>,
 }
 
 #[derive(Serialize)]
-struct OwnedFileRef<'a> {
-    collections: &'a BTreeSet<ItemId>,
+struct OwnedFileRef {
+    collections: Vec<OwnedEntry>,
 }
 
 impl Owned {
     fn load(path: PathBuf) -> Result<Self, StateError> {
-        let ids = match std::fs::read(&path) {
+        let stored = match std::fs::read(&path) {
             Ok(bytes) => {
                 serde_json::from_slice::<OwnedFile>(&bytes)
                     .map_err(|source| StateError::Json {
@@ -540,43 +584,78 @@ impl Owned {
                     })?
                     .collections
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(source) => return Err(StateError::Io { path, source }),
         };
+        let mut created = BTreeMap::new();
+        let mut legacy = Vec::new();
+        for entry in stored {
+            match entry {
+                StoredEntry::Current(entry) => {
+                    created.insert(entry.id, entry.created);
+                }
+                StoredEntry::Legacy(id) => legacy.push(id.to_string()),
+            }
+        }
+        if !legacy.is_empty() {
+            warn!(
+                collections = legacy.join(", "),
+                "collections recorded without a creation time are no longer treated as vetrina's"
+            );
+        }
         Ok(Self {
             path,
-            ids: Mutex::new(ids),
+            created: Mutex::new(created),
         })
     }
 
-    fn contains(&self, id: ItemId) -> bool {
-        self.ids.lock().is_ok_and(|ids| ids.contains(&id))
+    fn knows(&self, id: ItemId) -> bool {
+        self.created
+            .lock()
+            .is_ok_and(|created| created.contains_key(&id))
     }
 
-    fn insert(&self, id: ItemId) -> Result<(), StateError> {
-        let mut ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
-        if ids.insert(id) {
-            self.persist(&ids)?;
+    fn matches(&self, id: ItemId, created: Option<Timestamp>) -> bool {
+        let Some(created) = created else {
+            return false;
+        };
+        self.created.lock().is_ok_and(|recorded| {
+            recorded
+                .get(&id)
+                .is_some_and(|recorded| recorded.as_second() == created.as_second())
+        })
+    }
+
+    fn insert(&self, id: ItemId, at: Timestamp) -> Result<(), StateError> {
+        let mut created = self.created.lock().unwrap_or_else(PoisonError::into_inner);
+        if created.insert(id, at) != Some(at) {
+            self.persist(&created)?;
         }
         Ok(())
     }
 
     fn remove(&self, id: ItemId) -> Result<(), StateError> {
-        let mut ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
-        if ids.remove(&id) {
-            self.persist(&ids)?;
+        let mut created = self.created.lock().unwrap_or_else(PoisonError::into_inner);
+        if created.remove(&id).is_some() {
+            self.persist(&created)?;
         }
         Ok(())
     }
 
-    fn persist(&self, ids: &BTreeSet<ItemId>) -> Result<(), StateError> {
-        let bytes =
-            serde_json::to_vec_pretty(&OwnedFileRef { collections: ids }).map_err(|source| {
-                StateError::Json {
-                    path: self.path.clone(),
-                    source,
-                }
-            })?;
+    fn persist(&self, created: &BTreeMap<ItemId, Timestamp>) -> Result<(), StateError> {
+        let file = OwnedFileRef {
+            collections: created
+                .iter()
+                .map(|(id, created)| OwnedEntry {
+                    id: *id,
+                    created: *created,
+                })
+                .collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&file).map_err(|source| StateError::Json {
+            path: self.path.clone(),
+            source,
+        })?;
         write_atomic(&self.path, &bytes)
     }
 }
