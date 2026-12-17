@@ -173,7 +173,7 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
             continue;
         };
         attempts += 1;
-        let outcome = apply(ctx, &store, title, poster).await;
+        let outcome = apply(ctx, &store, &mut rotation, title, poster).await;
         let entry = rotation.items.entry(title.id).or_default();
         match outcome {
             Ok((tag, content)) => {
@@ -254,7 +254,11 @@ async fn recheck(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    warn!(item = %title.id, error = %describe(&error), "cannot read the poster back");
+                    report.error(format_args!(
+                        "{}: cannot read back the poster vetrina set: {}",
+                        title.label,
+                        describe(&error)
+                    ));
                 }
             }
             continue;
@@ -342,6 +346,7 @@ struct Failure {
 async fn apply(
     ctx: &Context,
     store: &Store<'_>,
+    rotation: &mut Rotation,
     title: &Title,
     poster: &Poster,
 ) -> Result<(Option<String>, Option<Content>), Failure> {
@@ -349,6 +354,14 @@ async fn apply(
     keep_original(ctx, store, title)
         .await
         .map_err(|error| Failure { error, sent: false })?;
+    let entry = rotation.items.entry(title.id).or_default();
+    entry.content = None;
+    if entry.tag.take().is_some() {
+        store.save_rotation(rotation).map_err(|error| Failure {
+            error: anyhow::Error::new(error).context("cannot save the rotation state"),
+            sent: false,
+        })?;
+    }
     jellyfin
         .download_remote_image(title.id, ImageType::Primary, &poster.url)
         .await

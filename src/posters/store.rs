@@ -46,7 +46,7 @@ impl Entry {
         content: Option<Content>,
     ) {
         self.changed = Some(at);
-        self.tag = tag;
+        self.tag = tag.filter(|_| content.is_some());
         self.url = Some(url);
         self.content = content;
         self.failed = None;

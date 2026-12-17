@@ -1,9 +1,9 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use jiff::{SignedDuration, Timestamp};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::pool::{Pool, Rules};
 use super::store::{Content, Entry, Rotation, Store};
@@ -18,7 +18,7 @@ use crate::schedule::Timezone;
 use crate::secret::Secrets;
 use crate::state::StateStore;
 use crate::testkit::{
-    MOVIE_A, MOVIE_B, MOVIE_C, MockServer, Reply, SERIES_A, TempDir, client, fake_jellyfin,
+    MOVIE_A, MOVIE_B, MOVIE_C, MockServer, Reply, SERIES_A, SHOWS, TempDir, client, fake_jellyfin,
 };
 
 fn candidate(
@@ -205,8 +205,16 @@ fn days_ago(days: i64) -> Timestamp {
 
 #[tokio::test]
 async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped() {
+    let dir = TempDir::new();
+    let state_file = dir.path().join("posters/state.json");
+    let downloads = Arc::new(Mutex::new((0, None)));
+    let server_downloads = Arc::clone(&downloads);
     let fallback = fake_jellyfin();
     let server = MockServer::start(move |request| {
+        let Ok(mut downloads) = server_downloads.lock() else {
+            return Reply::status(500);
+        };
+        let version: u32 = downloads.0;
         let poster = |name: &str| {
             json!({ "Url": format!("https://example.org/{name}.jpg"), "ProviderName": "TheMovieDb",
                     "Width": 1000, "Height": 1500, "Language": "en", "CommunityRating": 5.0, "VoteCount": 10 })
@@ -214,13 +222,35 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
         if request.path.ends_with("/RemoteImages") {
             return Reply::json(json!({ "Images": [poster("a"), poster("b"), poster("c")], "TotalRecordCount": 3 }));
         }
+        if request.method == "GET" && request.path == format!("/Items/{SERIES_A}/Images/Primary") {
+            return Reply::json(json!({ "not": "an image", "version": version }));
+        }
         if request.path.ends_with("/Images/Primary") {
             return Reply::json(json!({ "not": "an image" }));
+        }
+        if request.path == "/Items"
+            && (request.param("parentId").as_deref() == Some(SHOWS)
+                || request.param("ids").is_some_and(|ids| ids.contains(SERIES_A)))
+        {
+            let tag = if version == 0 { "tag".to_owned() } else { format!("tag-{version}") };
+            let items: Vec<Value> = request
+                .param("startIndex")
+                .is_none_or(|start| start == "0")
+                .then(|| {
+                    json!({ "Id": SERIES_A, "Name": "Delta", "Type": "Series", "Path": "/media/shows/Delta",
+                            "DateCreated": "2026-12-17T11:05:10.0456011Z", "ImageTags": { "Primary": tag } })
+                })
+                .into_iter()
+                .collect();
+            return Reply::json(json!({ "Items": items, "TotalRecordCount": 0, "StartIndex": 0 }));
+        }
+        if request.path == format!("/Items/{SERIES_A}/RemoteImages/Download") {
+            downloads.1 = std::fs::read(&state_file).ok();
+            downloads.0 += 1;
         }
         fallback(request)
     })
     .await;
-    let dir = TempDir::new();
     let state = StateStore::open(dir.path()).expect("state");
     let store = Store::new(&state, true);
     let series = ItemId::parse(SERIES_A).expect("id");
@@ -232,7 +262,9 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
         Entry {
             missing: Some(days_ago(5)),
             content: Some(Content::of(
-                json!({ "not": "an image" }).to_string().as_bytes(),
+                json!({ "not": "an image", "version": 0 })
+                    .to_string()
+                    .as_bytes(),
             )),
             ..changed("https://example.org/a.jpg", "before")
         },
@@ -326,6 +358,33 @@ async fn nothing_changes_without_a_restorable_original_and_lookups_stay_capped()
     );
     let after = std::fs::read(dir.path().join("posters/state.json")).expect("state file");
     assert_eq!(before, after);
+
+    let report = rotate(&live).await.expect("rotate again");
+    assert_eq!(report.changes.len(), 1, "{report}");
+    assert_eq!(report.changes[0].item, Some(series));
+    let crashed = downloads
+        .lock()
+        .expect("downloads")
+        .1
+        .take()
+        .expect("state at the download");
+    std::fs::write(dir.path().join("posters/state.json"), crashed).expect("crash");
+    let report = rotate(&live).await.expect("rotate after a crash");
+    assert!(
+        report
+            .changes
+            .iter()
+            .all(|change| change.action == "rotate"),
+        "{report}"
+    );
+    let report = restore(&live).await.expect("restore");
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|change| change.action == "restore" && change.item == Some(series)),
+        "{report}"
+    );
 }
 
 #[tokio::test]
