@@ -207,6 +207,10 @@ async fn collection_round_trip() {
     deleted.expect("delete");
     assert!(client.item(id.item_id()).await.expect("lookup").is_none());
     assert!(
+        !Raw::new(&server).folder_exists(&name).await,
+        "the collection's folder outlived the delete"
+    );
+    assert!(
         client
             .collections()
             .await
@@ -300,18 +304,21 @@ async fn exercise_collection(
 }
 
 const CLOCK_RESOLUTION: Duration = Duration::from_millis(1100);
+const SAVE_SETTLE: Duration = Duration::from_secs(3);
 
 #[tokio::test]
 async fn hand_recreated_collection_is_not_owned() {
     let server = require_server!();
     let scratch = Scratch::new("recreated");
     let client = connect(&server, &server.libraries, Mode::Live, &scratch).await;
-    let movie = scan_all(&client)
+    let movies: Vec<ItemId> = scan_all(&client)
         .await
         .into_iter()
-        .find(|item| item.kind == ItemKind::Movie)
-        .expect("a movie")
-        .id;
+        .filter(|item| item.kind == ItemKind::Movie)
+        .map(|item| item.id)
+        .take(2)
+        .collect();
+    let (movie, other) = (movies[0], movies[1]);
     let name = format!("vetrina-test-foundation-recreated-{}", std::process::id());
     let ours = client
         .create_collection(&name, &[movie])
@@ -327,6 +334,31 @@ async fn hand_recreated_collection_is_not_owned() {
     raw.delete(theirs, &client).await;
     assert_eq!(theirs, ours.item_id(), "Jellyfin reused the id");
     outcome.expect("vetrina left the hand-made collection alone");
+
+    let picks = format!("vetrina-test-foundation-hijack-{}", std::process::id());
+    let person = raw.create(&format!("{picks}: Picks"), movie).await;
+    let hijack = client
+        .create_collection(&format!("{picks}? Picks"), &[other])
+        .await;
+    let kept = client
+        .item(person)
+        .await
+        .expect("lookup")
+        .map(|item| item.name);
+    let members: Vec<ItemId> = client
+        .collection_members(CollectionId::new(person))
+        .await
+        .expect("members")
+        .into_iter()
+        .map(|member| member.id)
+        .collect();
+    raw.delete(person, &client).await;
+    assert!(
+        matches!(hijack, Err(Error::Refused(Refusal::NameTaken { .. }))),
+        "{hijack:?}"
+    );
+    assert_eq!(kept, Some(format!("{picks}: Picks")));
+    assert_eq!(members, [movie]);
 }
 
 async fn refuses_everything(client: &Client, id: ItemId, movie: ItemId) -> Result<(), String> {
@@ -389,7 +421,29 @@ impl Raw {
         ItemId::parse(created["Id"].as_str().expect("Id")).expect("id")
     }
 
+    async fn folder_exists(&self, name: &str) -> bool {
+        let url = reqwest::Url::parse_with_params(
+            &self.url.join("/Environment/DirectoryContents"),
+            [
+                ("path", "/config/data/collections"),
+                ("includeDirectories", "true"),
+            ],
+        )
+        .expect("url");
+        let request = self
+            .http
+            .client()
+            .get(url)
+            .header("Authorization", &self.auth);
+        let fetched = self.http.fetch(request).await.expect("list folders");
+        assert!(fetched.status.is_success(), "{}", fetched.status);
+        let entries: Vec<serde_json::Value> = serde_json::from_slice(&fetched.body).expect("json");
+        let folder = format!("{name} [boxset]");
+        entries.iter().any(|entry| entry["Name"] == folder.as_str())
+    }
+
     async fn delete(&self, id: ItemId, client: &Client) {
+        tokio::time::sleep(SAVE_SETTLE).await;
         for _ in 0..5 {
             let request = self
                 .http
@@ -406,6 +460,12 @@ impl Raw {
         panic!("{id} survived five deletes");
     }
 }
+
+const WEBP: &[u8] = &[
+    0x52, 0x49, 0x46, 0x46, 0x22, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c,
+    0x16, 0x00, 0x00, 0x00, 0x2f, 0x03, 0x40, 0x01, 0x00, 0x07, 0xd0, 0xb2, 0xca, 0x34, 0xb3, 0xff,
+    0x01, 0x80, 0x20, 0xfc, 0x6f, 0x9b, 0x88, 0xe8, 0x7f, 0x08,
+];
 
 #[tokio::test]
 async fn image_download_then_restore() {
@@ -436,21 +496,34 @@ async fn image_download_then_restore() {
         .next()
         .expect("a remote poster");
 
+    let webp = Image {
+        content_type: "image/webp".into(),
+        bytes: WEBP.to_vec().into(),
+    };
     let swapped = async {
+        client
+            .upload_image(movie.id, ImageType::Primary, &webp)
+            .await?;
+        let stored = client.image(movie.id, ImageType::Primary).await?;
         client
             .download_remote_image(movie.id, ImageType::Primary, &candidate.url)
             .await?;
         let item = client.item(movie.id).await?.expect("movie still exists");
         let image = client.image(movie.id, ImageType::Primary).await?;
-        Ok::<_, Error>((item.image_tags.get(&ImageType::Primary).cloned(), image))
+        Ok::<_, Error>((
+            stored,
+            item.image_tags.get(&ImageType::Primary).cloned(),
+            image,
+        ))
     }
     .await;
     let restored = client
         .upload_image(movie.id, ImageType::Primary, &original)
         .await;
-    let (swapped_tag, swapped_image) = swapped.expect("download a remote poster");
+    let (stored, swapped_tag, swapped_image) = swapped.expect("swap the poster");
     restored.expect("restore the original poster");
 
+    assert_eq!(stored, Some(webp), "the stored WebP came back altered");
     assert_ne!(swapped_tag, original_tag);
     assert_ne!(
         swapped_image.map(|image| image.bytes),

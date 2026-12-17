@@ -6,8 +6,11 @@ use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tracing::{info, warn};
 
 const HEARTBEAT_FILE: &str = ".heartbeat";
+const STALE_TEMP_AFTER: Duration = Duration::from_secs(600);
+const SWEEP_DEPTH: u8 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
@@ -69,6 +72,7 @@ impl StateStore {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StateError> {
         let dir = dir.as_ref();
         fs::create_dir_all(dir).map_err(|source| io_error(dir, source))?;
+        sweep_temp_files(dir, SWEEP_DEPTH);
         Ok(Self {
             dir: Arc::from(dir),
         })
@@ -210,6 +214,43 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StateError> 
         let _ = fs::remove_file(&temp);
         io_error(path, source)
     })
+}
+
+fn sweep_temp_files(dir: &Path, depth: u8) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            if depth > 0 {
+                sweep_temp_files(&path, depth - 1);
+            }
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let stale = kind.is_file()
+            && name.starts_with('.')
+            && name.ends_with(".tmp")
+            && entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= STALE_TEMP_AFTER);
+        if stale {
+            match fs::remove_file(&path) {
+                Ok(()) => info!(path = %path.display(), "removed a leftover temporary state file"),
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "cannot remove a leftover temporary state file")
+                }
+            }
+        }
+    }
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, StateError> {

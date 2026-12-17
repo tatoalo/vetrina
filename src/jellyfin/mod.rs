@@ -2,24 +2,23 @@ mod collections;
 mod error;
 mod images;
 mod items;
+mod owned;
 mod scan;
 #[cfg(test)]
 mod tests;
 mod types;
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt::{self, Display};
-use std::io;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use bytes::Bytes;
-use jiff::Timestamp;
 use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use tokio::sync::{OnceCell, Semaphore};
 use tracing::{debug, info, warn};
 
@@ -27,7 +26,9 @@ use crate::config::{BaseUrl, JellyfinConfig};
 use crate::http::{Fetched, Http, Retry};
 use crate::model::{CollectionId, ItemId, ItemKind};
 use crate::secret::Secret;
-use crate::state::{StateError, StateStore, write_atomic};
+use crate::state::StateStore;
+
+use owned::Owned;
 
 pub use collections::Collection;
 pub use error::{Error, Refusal};
@@ -72,6 +73,7 @@ pub struct Library {
     id: ItemId,
     name: Arc<str>,
     collection_type: Option<String>,
+    nested: bool,
 }
 
 impl Library {
@@ -127,6 +129,7 @@ impl Query {
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
+    scope: Option<Arc<str>>,
 }
 
 struct Inner {
@@ -139,6 +142,7 @@ struct Inner {
     owned: Owned,
     placeholders: AtomicU32,
     user: OnceCell<ItemId>,
+    touched: Mutex<HashMap<ItemId, Instant>>,
 }
 
 #[derive(Debug)]
@@ -210,7 +214,7 @@ impl Client {
         .map_err(|_| Error::Unsupported("the API key cannot be sent in a header"))?;
         auth.set_sensitive(true);
         let transport = Transport {
-            http,
+            http: http.with_secrets([&settings.api_key]),
             base: settings.url,
             auth,
             permits: Semaphore::new(settings.concurrency.max(1)),
@@ -228,7 +232,7 @@ impl Client {
             .await?;
         let (libraries, locations) = resolve_libraries(&folders, &settings.libraries)?;
         let owned = Owned::load(state.reserved_path(OWNED_COLLECTIONS_FILE))?;
-        Ok(Self {
+        let client = Self {
             inner: Arc::new(Inner {
                 transport,
                 mode,
@@ -239,12 +243,31 @@ impl Client {
                 owned,
                 placeholders: AtomicU32::new(0),
                 user: OnceCell::new(),
+                touched: Mutex::new(HashMap::new()),
             }),
-        })
+            scope: None,
+        };
+        if !client.is_dry_run() && client.inner.owned.has_pending() {
+            match client.boxsets().await {
+                Ok(listed) => client.inner.owned.reconcile(&listed)?,
+                Err(error) => warn!(
+                    error = %error,
+                    "cannot check on interrupted collection creations yet"
+                ),
+            }
+        }
+        Ok(client)
     }
 
-    pub fn mode(&self) -> Mode {
-        self.inner.mode
+    pub(crate) fn scoped(&self, scope: &str) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            scope: Some(Arc::from(scope)),
+        }
+    }
+
+    fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
     }
 
     pub fn is_dry_run(&self) -> bool {
@@ -285,13 +308,6 @@ impl Client {
             .and_then(|index| self.inner.libraries.get(index))
     }
 
-    pub async fn library_of(&self, id: ItemId) -> Result<Option<&Library>, Error> {
-        Ok(self
-            .item(id)
-            .await?
-            .and_then(|item| self.library_of_item(&item)))
-    }
-
     fn library_of_item(&self, item: &Item) -> Option<&Library> {
         item.path
             .as_deref()
@@ -324,7 +340,11 @@ impl Client {
     }
 
     fn owns_item(&self, item: &Item) -> bool {
-        item.kind == ItemKind::BoxSet && self.inner.owned.matches(item.id, item.date_created)
+        item.kind == ItemKind::BoxSet
+            && self
+                .inner
+                .owned
+                .matches(item.id, item.date_created, self.scope())
     }
 
     async fn ensure_owned(&self, id: CollectionId) -> Result<(), Error> {
@@ -387,6 +407,25 @@ impl Client {
             .copied()
     }
 
+    fn touch(&self, id: ItemId) {
+        if !self.is_dry_run() {
+            self.inner
+                .touched
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id, Instant::now());
+        }
+    }
+
+    fn touched_at(&self, id: ItemId) -> Option<Instant> {
+        self.inner
+            .touched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .copied()
+    }
+
     fn next_placeholder(&self) -> ItemId {
         ItemId::placeholder(self.inner.placeholders.fetch_add(1, Ordering::Relaxed) + 1)
     }
@@ -417,6 +456,7 @@ impl fmt::Debug for Client {
         f.debug_struct("Client")
             .field("base", &self.inner.transport.base)
             .field("mode", &self.inner.mode)
+            .field("scope", &self.scope)
             .field("libraries", &self.inner.libraries)
             .finish_non_exhaustive()
     }
@@ -517,6 +557,7 @@ fn resolve_libraries(
                 id,
                 name: Arc::from(name.as_str()),
                 collection_type: folder.collection_type.clone(),
+                nested: false,
             }),
             None => missing.push(name.clone()),
         }
@@ -524,7 +565,7 @@ fn resolve_libraries(
     if !missing.is_empty() {
         return Err(Error::MissingLibraries(missing));
     }
-    let locations = folders
+    let locations: Vec<Location> = folders
         .iter()
         .flat_map(|folder| {
             let library = libraries.iter().position(|lib| *lib.name == folder.name);
@@ -534,6 +575,16 @@ fn resolve_libraries(
             })
         })
         .collect();
+    for (index, library) in libraries.iter_mut().enumerate() {
+        library.nested = locations
+            .iter()
+            .filter(|own| own.library == Some(index))
+            .any(|own| {
+                locations
+                    .iter()
+                    .any(|other| other.library != Some(index) && within(&other.root, &own.root))
+            });
+    }
     Ok((libraries, locations))
 }
 
@@ -543,119 +594,4 @@ fn within(path: &str, root: &str) -> bool {
         && path
             .strip_prefix(root)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
-}
-
-struct Owned {
-    path: PathBuf,
-    created: Mutex<BTreeMap<ItemId, Timestamp>>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct OwnedEntry {
-    id: ItemId,
-    created: Timestamp,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StoredEntry {
-    Current(OwnedEntry),
-    Legacy(ItemId),
-}
-
-#[derive(Default, Deserialize)]
-struct OwnedFile {
-    collections: Vec<StoredEntry>,
-}
-
-#[derive(Serialize)]
-struct OwnedFileRef {
-    collections: Vec<OwnedEntry>,
-}
-
-impl Owned {
-    fn load(path: PathBuf) -> Result<Self, StateError> {
-        let stored = match std::fs::read(&path) {
-            Ok(bytes) => {
-                serde_json::from_slice::<OwnedFile>(&bytes)
-                    .map_err(|source| StateError::Json {
-                        path: path.clone(),
-                        source,
-                    })?
-                    .collections
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(source) => return Err(StateError::Io { path, source }),
-        };
-        let mut created = BTreeMap::new();
-        let mut legacy = Vec::new();
-        for entry in stored {
-            match entry {
-                StoredEntry::Current(entry) => {
-                    created.insert(entry.id, entry.created);
-                }
-                StoredEntry::Legacy(id) => legacy.push(id.to_string()),
-            }
-        }
-        if !legacy.is_empty() {
-            warn!(
-                collections = legacy.join(", "),
-                "collections recorded without a creation time are no longer treated as vetrina's"
-            );
-        }
-        Ok(Self {
-            path,
-            created: Mutex::new(created),
-        })
-    }
-
-    fn knows(&self, id: ItemId) -> bool {
-        self.created
-            .lock()
-            .is_ok_and(|created| created.contains_key(&id))
-    }
-
-    fn matches(&self, id: ItemId, created: Option<Timestamp>) -> bool {
-        let Some(created) = created else {
-            return false;
-        };
-        self.created.lock().is_ok_and(|recorded| {
-            recorded
-                .get(&id)
-                .is_some_and(|recorded| recorded.as_second() == created.as_second())
-        })
-    }
-
-    fn insert(&self, id: ItemId, at: Timestamp) -> Result<(), StateError> {
-        let mut created = self.created.lock().unwrap_or_else(PoisonError::into_inner);
-        if created.insert(id, at) != Some(at) {
-            self.persist(&created)?;
-        }
-        Ok(())
-    }
-
-    fn remove(&self, id: ItemId) -> Result<(), StateError> {
-        let mut created = self.created.lock().unwrap_or_else(PoisonError::into_inner);
-        if created.remove(&id).is_some() {
-            self.persist(&created)?;
-        }
-        Ok(())
-    }
-
-    fn persist(&self, created: &BTreeMap<ItemId, Timestamp>) -> Result<(), StateError> {
-        let file = OwnedFileRef {
-            collections: created
-                .iter()
-                .map(|(id, created)| OwnedEntry {
-                    id: *id,
-                    created: *created,
-                })
-                .collect(),
-        };
-        let bytes = serde_json::to_vec_pretty(&file).map_err(|source| StateError::Json {
-            path: self.path.clone(),
-            source,
-        })?;
-        write_atomic(&self.path, &bytes)
-    }
 }

@@ -21,7 +21,15 @@ pub struct App {
 
 impl App {
     pub fn new(config: Config, jellyfin_api_key: Secret, secrets: Secrets) -> anyhow::Result<Self> {
-        let http = Http::new(&config.http)?;
+        let http = Http::new(&config.http)?.with_secrets(
+            [
+                Some(&jellyfin_api_key),
+                secrets.mdblist_api_key().ok(),
+                secrets.llm_api_key(),
+            ]
+            .into_iter()
+            .flatten(),
+        );
         let state = StateStore::open(&config.state_dir)?;
         let jobs = registry(&config)?;
         Ok(Self {
@@ -32,11 +40,6 @@ impl App {
             state,
             jobs,
         })
-    }
-
-    pub fn with_http(mut self, http: Http) -> Self {
-        self.http = http;
-        self
     }
 
     pub fn config(&self) -> &Config {
@@ -73,7 +76,8 @@ impl App {
     ) -> Result<Context, jellyfin::Error> {
         let dry_run = dry_run || self.config.dry_run;
         let mode = if dry_run { Mode::DryRun } else { Mode::Live };
-        let jellyfin = self.connect(mode).await?;
+        let module = job.split('.').next().unwrap_or(job);
+        let jellyfin = self.connect(mode).await?.scoped(module);
         Ok(Context {
             job,
             dry_run,
@@ -102,7 +106,15 @@ impl App {
             },
             Err(error) => {
                 let mut report = Report::new(name, dry_run);
-                report.error(format_args!("cannot reach Jellyfin: {}", describe(&error)));
+                match error {
+                    jellyfin::Error::State(error) => report.error(format_args!(
+                        "cannot read vetrina's state: {}",
+                        describe(&error)
+                    )),
+                    error => {
+                        report.error(format_args!("cannot reach Jellyfin: {}", describe(&error)))
+                    }
+                }
                 report
             }
         };

@@ -112,15 +112,22 @@ pub async fn run(app: &App, dry_run: bool) -> anyhow::Result<()> {
 
 async fn run_job(app: &App, job: &Job, dry_run: bool, shutdown: &mut Shutdown) -> bool {
     let name = job.spec.name();
-    let _lock = tokio::select! {
-        lock = app.state().lock(Lock::Jobs) => match lock {
-            Ok(lock) => lock,
-            Err(error) => {
-                warn!(job = name, %error, "cannot take the job lock; skipping this run");
-                return true;
+    let mut locking = pin!(app.state().lock(Lock::Jobs));
+    let _lock = loop {
+        tokio::select! {
+            lock = &mut locking => match lock {
+                Ok(lock) => break lock,
+                Err(error) => {
+                    warn!(job = name, %error, "cannot take the job lock; skipping this run");
+                    return true;
+                }
+            },
+            () = sleep(HEARTBEAT_INTERVAL) => {
+                beat(app);
+                info!(job = name, "still waiting for another vetrina run to finish");
             }
-        },
-        () = shutdown.recv() => return false,
+            () = shutdown.recv() => return false,
+        }
     };
     info!(job = name, "job started");
     let cancel = Cancel::default();

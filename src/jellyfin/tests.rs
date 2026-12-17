@@ -1,10 +1,13 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use bytes::Bytes;
 
 use super::{Error, Image, Mode, Refusal};
 use crate::model::{CollectionId, ImageType, ItemId, ItemKind};
 use crate::testkit::{
-    MOVIE_A, MOVIE_B, MockServer, NEW_BOXSET, SERIES_A, TempDir, USER_BOXSET, VIDEO, YOUTUBE,
-    client, fake_jellyfin,
+    MOVIE_A, MOVIE_B, MockServer, NEW_BOXSET, Reply, SERIES_A, TempDir, USER_BOXSET, VIDEO,
+    YOUTUBE, client, fake_jellyfin,
 };
 
 fn id(text: &str) -> ItemId {
@@ -22,7 +25,22 @@ fn mutating(server: &MockServer) -> Vec<String> {
 
 #[tokio::test]
 async fn delete_collection_refuses_anything_but_an_owned_boxset() {
-    let server = MockServer::start(fake_jellyfin()).await;
+    let lingering = Arc::new(AtomicBool::new(true));
+    let fake = fake_jellyfin();
+    let server = MockServer::start({
+        let lingering = Arc::clone(&lingering);
+        move |request| {
+            if request.path == "/Environment/DirectoryContents"
+                && lingering.swap(false, Ordering::SeqCst)
+            {
+                return Reply::json(serde_json::json!([
+                    { "Name": "Ours [boxset]", "Path": "/config/data/collections/Ours [boxset]", "Type": "Directory" }
+                ]));
+            }
+            fake(request)
+        }
+    })
+    .await;
     let state = TempDir::new();
     let jellyfin = client(&server, &state, Mode::Live).await;
 
@@ -56,9 +74,58 @@ async fn delete_collection_refuses_anything_but_an_owned_boxset() {
         mutating(&server),
         [
             "POST /Collections".to_owned(),
-            format!("DELETE /Items/{NEW_BOXSET}")
+            format!("DELETE /Items/{NEW_BOXSET}"),
+            "POST /Collections".to_owned(),
+            format!("DELETE /Items/{NEW_BOXSET}"),
         ]
     );
+}
+
+#[tokio::test]
+async fn an_interrupted_create_is_owned_by_its_module_on_the_next_use() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let fake = fake_jellyfin();
+    let server = MockServer::start({
+        let fail = Arc::clone(&fail);
+        move |request| {
+            let lookup =
+                request.method == "GET" && request.param("ids").as_deref() == Some(NEW_BOXSET);
+            if lookup && fail.swap(false, Ordering::SeqCst) {
+                return Reply::status(500);
+            }
+            fake(request)
+        }
+    })
+    .await;
+    let state = TempDir::new();
+    let first = client(&server, &state, Mode::Live).await.scoped("seasons");
+    let failed = first.create_collection("Ours", &[id(MOVIE_A)]).await;
+    assert!(matches!(failed, Err(Error::Status { .. })), "{failed:?}");
+
+    let ours = CollectionId::new(id(NEW_BOXSET));
+    let admin = client(&server, &state, Mode::Live).await;
+    let seasons = admin.scoped("seasons");
+    let curator = admin.scoped("curator");
+    assert!(seasons.owns(ours).await.expect("owns"));
+    assert!(admin.owns(ours).await.expect("owns"));
+    assert!(!curator.owns(ours).await.expect("owns"));
+    assert!(
+        !seasons
+            .owns(CollectionId::new(id(USER_BOXSET)))
+            .await
+            .expect("owns")
+    );
+    let listed = curator.collections().await.expect("collections");
+    assert!(listed.iter().all(|collection| !collection.owned));
+    assert!(matches!(
+        curator.delete_collection(ours).await,
+        Err(Error::Refused(Refusal::NotOwned { .. }))
+    ));
+    assert!(matches!(
+        curator.create_collection("ours", &[id(MOVIE_B)]).await,
+        Err(Error::Refused(Refusal::NameTaken { .. }))
+    ));
+    seasons.delete_collection(ours).await.expect("delete");
 }
 
 #[tokio::test]
@@ -131,6 +198,14 @@ async fn scan_never_leaves_the_allow_list() {
             .all(|request| request.param("parentId").as_deref() != Some(YOUTUBE))
     );
 
+    let movies = jellyfin.library("Movies").expect("movies");
+    assert_eq!(
+        jellyfin
+            .count(movies, &[ItemKind::Movie])
+            .await
+            .expect("count"),
+        3
+    );
     let named = jellyfin
         .scan(&[ItemKind::Movie])
         .library("YouTube")

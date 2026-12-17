@@ -24,6 +24,8 @@ pub const SERIES_A: &str = "20000000000000000000000000000004";
 pub const VIDEO: &str = "30000000000000000000000000000001";
 pub const USER_BOXSET: &str = "40000000000000000000000000000001";
 pub const NEW_BOXSET: &str = "40000000000000000000000000000002";
+pub const PRIVATE: &str = "10000000000000000000000000000004";
+pub const NESTED: &str = "30000000000000000000000000000002";
 
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -171,11 +173,16 @@ impl Drop for TempDir {
 }
 
 fn item(id: &str, name: &str, kind: &str, root: &str) -> Value {
+    let path = if kind == "BoxSet" {
+        format!("{root}/{name} [boxset]")
+    } else {
+        format!("{root}/{name}")
+    };
     json!({
         "Id": id,
         "Name": name,
         "Type": kind,
-        "Path": format!("{root}/{name}"),
+        "Path": path,
         "DateCreated": "2026-12-17T11:05:10.0456011Z",
         "ImageTags": { "Primary": "tag" },
     })
@@ -186,30 +193,57 @@ fn catalog() -> Vec<(&'static str, Value)> {
         (MOVIES, item(MOVIE_A, "Alpha", "Movie", "/media/movies")),
         (MOVIES, item(MOVIE_B, "Bravo", "Movie", "/media/movies")),
         (MOVIES, item(MOVIE_C, "Charlie", "Movie", "/media/movies")),
+        (
+            MOVIES,
+            item(NESTED, "Hidden", "Movie", "/media/movies/private"),
+        ),
         (SHOWS, item(SERIES_A, "Delta", "Series", "/media/shows")),
         (YOUTUBE, item(VIDEO, "Clip", "Movie", "/media/youtube")),
         (
             "",
-            item(USER_BOXSET, "Theirs", "BoxSet", "/config/collections"),
+            item(USER_BOXSET, "Theirs", "BoxSet", "/config/data/collections"),
         ),
         (
             "",
-            item(NEW_BOXSET, "Ours", "BoxSet", "/config/collections"),
+            item(NEW_BOXSET, "Ours", "BoxSet", "/config/data/collections"),
         ),
     ]
 }
 
-pub fn fake_jellyfin() -> impl Fn(&Request) -> Reply + Send + Sync + 'static {
-    let deleted = Mutex::new(HashSet::new());
-    move |request| respond(request, &deleted)
+#[derive(Default)]
+struct Fake {
+    deleted: HashSet<String>,
+    created_at: Option<String>,
 }
 
-fn respond(request: &Request, deleted: &Mutex<HashSet<String>>) -> Reply {
-    let gone = |id: &Value| {
-        deleted
-            .lock()
-            .is_ok_and(|deleted| id.as_str().is_some_and(|id| deleted.contains(id)))
-    };
+pub fn fake_jellyfin() -> impl Fn(&Request) -> Reply + Send + Sync + 'static {
+    let fake = Mutex::new(Fake::default());
+    move |request| respond(request, &fake)
+}
+
+fn current(fake: &Mutex<Fake>) -> Vec<(&'static str, Value)> {
+    let fake = fake.lock().expect("fake state");
+    catalog()
+        .into_iter()
+        .filter(|(_, item)| {
+            item["Id"]
+                .as_str()
+                .is_some_and(|id| !fake.deleted.contains(id))
+        })
+        .map(|(library, mut item)| {
+            if let Some(at) = fake
+                .created_at
+                .as_ref()
+                .filter(|_| item["Id"] == NEW_BOXSET)
+            {
+                item["DateCreated"] = json!(at);
+            }
+            (library, item)
+        })
+        .collect()
+}
+
+fn respond(request: &Request, fake: &Mutex<Fake>) -> Reply {
     let segments: Vec<&str> = request.path.trim_matches('/').split('/').collect();
     match (request.method.as_str(), segments.as_slice()) {
         ("GET", ["System", "Info"]) => {
@@ -219,23 +253,36 @@ fn respond(request: &Request, deleted: &Mutex<HashSet<String>>) -> Reply {
             { "Name": "Movies", "ItemId": MOVIES, "CollectionType": "movies", "Locations": ["/media/movies"] },
             { "Name": "Shows", "ItemId": SHOWS, "CollectionType": "tvshows", "Locations": ["/media/shows"] },
             { "Name": "YouTube", "ItemId": YOUTUBE, "CollectionType": "movies", "Locations": ["/media/youtube"] },
+            { "Name": "Private", "ItemId": PRIVATE, "CollectionType": "movies", "Locations": ["/media/movies/private"] },
+        ])),
+        ("GET", ["Environment", "DirectoryContents"]) => Reply::json(json!([])),
+        ("GET", ["Items", _, "Images"]) => Reply::json(json!([
+            { "ImageType": "Primary", "Path": "/config/metadata/poster.jpg" },
         ])),
         ("GET", ["Users"]) => Reply::json(json!([
             { "Id": "50000000000000000000000000000001", "Name": "admin", "Policy": { "IsAdministrator": true } },
         ])),
         ("GET", ["Items"]) => {
             let items: Vec<Value> = match (request.param("ids"), request.param("parentId")) {
-                (Some(ids), _) => catalog()
+                (Some(ids), _) => current(fake)
                     .into_iter()
                     .map(|(_, item)| item)
                     .filter(|item| ids.split(',').any(|id| item["Id"] == id))
-                    .filter(|item| !gone(&item["Id"]))
                     .collect(),
-                (None, Some(parent)) => catalog()
+                (None, Some(parent)) => current(fake)
                     .into_iter()
                     .filter(|(library, _)| *library == parent)
                     .map(|(_, item)| item)
                     .collect(),
+                (None, None) if request.param("includeItemTypes").as_deref() == Some("BoxSet") => {
+                    let created = fake.lock().expect("fake state").created_at.is_some();
+                    current(fake)
+                        .into_iter()
+                        .map(|(_, item)| item)
+                        .filter(|item| item["Type"] == "BoxSet")
+                        .filter(|item| created || item["Id"] != NEW_BOXSET)
+                        .collect()
+                }
                 (None, None) => Vec::new(),
             };
             let start: usize = request
@@ -249,11 +296,17 @@ fn respond(request: &Request, deleted: &Mutex<HashSet<String>>) -> Reply {
             let page: Vec<Value> = items.into_iter().skip(start).take(limit).collect();
             Reply::json(json!({ "Items": page, "TotalRecordCount": 0, "StartIndex": start }))
         }
-        ("POST", ["Collections"]) => Reply::json(json!({ "Id": NEW_BOXSET })),
+        ("POST", ["Collections"]) => {
+            let mut fake = fake.lock().expect("fake state");
+            fake.created_at = Some(jiff::Timestamp::now().to_string());
+            fake.deleted.remove(NEW_BOXSET);
+            Reply::json(json!({ "Id": NEW_BOXSET }))
+        }
         ("DELETE", ["Items", id]) => {
-            if let Ok(mut deleted) = deleted.lock() {
-                deleted.insert((*id).to_owned());
-            }
+            fake.lock()
+                .expect("fake state")
+                .deleted
+                .insert((*id).to_owned());
             Reply::status(204)
         }
         ("POST" | "DELETE", _) => Reply::status(204),
