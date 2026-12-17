@@ -68,10 +68,16 @@ impl BaseUrl {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(format!("`{text}` must use http or https"));
         }
-        if url.host_str().is_none() || url.query().is_some() || url.fragment().is_some() {
-            return Err(format!(
-                "`{text}` must be a plain server address such as http://jellyfin:8096"
-            ));
+        if url.host_str().is_none()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(
+                "must be a plain server address such as http://jellyfin:8096, without credentials or a query"
+                    .to_owned(),
+            );
         }
         Ok(Self(url.as_str().trim_end_matches('/').to_owned()))
     }
