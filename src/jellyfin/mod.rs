@@ -248,12 +248,15 @@ impl Client {
             scope: None,
         };
         if !client.is_dry_run() && client.inner.owned.has_pending() {
-            match client.boxsets().await {
-                Ok(listed) => client.inner.owned.reconcile(&listed)?,
-                Err(error) => warn!(
+            let reconciled = match client.boxsets().await {
+                Ok(listed) => client.reconcile(&listed).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = reconciled {
+                warn!(
                     error = %error,
                     "cannot check on interrupted collection creations yet"
-                ),
+                );
             }
         }
         Ok(client)

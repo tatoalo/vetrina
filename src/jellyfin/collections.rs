@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::de::DeserializeOwned;
 use tracing::{error, info, warn};
 
@@ -14,6 +14,7 @@ const DELETE_ATTEMPTS: u32 = 3;
 const DELETE_SETTLE: Duration = Duration::from_secs(1);
 const FOLDER_SUFFIX: &str = " [boxset]";
 const CLOCK_SLACK: Duration = Duration::from_secs(1);
+const CLOCK_SKEW: SignedDuration = SignedDuration::from_secs(5);
 #[cfg(not(test))]
 const SAVE_SETTLE: Duration = Duration::from_secs(3);
 #[cfg(test)]
@@ -29,9 +30,7 @@ pub struct Collection {
 impl Client {
     pub async fn collections(&self) -> Result<Vec<Collection>, Error> {
         let listed = self.boxsets().await?;
-        if !self.is_dry_run() {
-            self.inner.owned.reconcile(&listed)?;
-        }
+        self.reconcile(&listed).await?;
         Ok(listed
             .into_iter()
             .map(|listed| Collection {
@@ -56,6 +55,41 @@ impl Client {
         Ok(listed)
     }
 
+    pub(super) async fn reconcile(&self, listed: &[Listed]) -> Result<(), Error> {
+        if self.is_dry_run() {
+            return Ok(());
+        }
+        let now = Timestamp::now();
+        for intent in self.inner.owned.pending() {
+            let earliest = intent.started - CLOCK_SKEW;
+            let latest = intent.until;
+            let mut claim = None;
+            for listed in listed {
+                let (Some(created), Some(path)) = (listed.date_created, listed.path.as_deref())
+                else {
+                    continue;
+                };
+                if folder_name(path) != intent.folder || created < earliest || created > latest {
+                    continue;
+                }
+                let members = self
+                    .collection_members(CollectionId::new(listed.id))
+                    .await?;
+                if members
+                    .iter()
+                    .all(|member| intent.members.contains(&member.id))
+                {
+                    claim = Some((listed.id, created, path.to_owned()));
+                }
+                break;
+            }
+            if claim.is_some() || now > latest {
+                self.inner.owned.resolve(&intent, claim)?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn collection_members(&self, id: CollectionId) -> Result<Vec<ItemSummary>, Error> {
         if self.is_dry_run() && id.is_placeholder() {
             return Ok(Vec::new());
@@ -75,13 +109,11 @@ impl Client {
             return Err(Error::Unsupported("collection names must not be empty"));
         }
         let existing = self.boxsets().await?;
-        if !self.is_dry_run() {
-            self.inner.owned.reconcile(&existing)?;
-        }
-        let folder = folder_key(name);
+        self.reconcile(&existing).await?;
+        let key = folder_key(name);
         if existing.iter().any(|listed| {
             listed.name.trim().eq_ignore_ascii_case(name)
-                || listed.path.as_deref().map(folder_of_path) == Some(folder.clone())
+                || listed.path.as_deref().map(folder_of_path) == Some(key.clone())
         }) {
             return Err(Refusal::NameTaken {
                 name: name.to_owned(),
@@ -89,12 +121,19 @@ impl Client {
             .into());
         }
         self.ensure_writable(members).await?;
+        let folder = jellyfin_folder(name);
         if !self.is_dry_run() {
-            self.inner.owned.begin(&folder, self.scope())?;
+            let until = Timestamp::now()
+                .checked_add(self.inner.transport.http.longest_exchange())
+                .and_then(|at| at.checked_add(CLOCK_SKEW))
+                .unwrap_or(Timestamp::MAX);
+            self.inner
+                .owned
+                .begin(&folder, self.scope(), members, until)?;
         }
         let (first, rest) = members.split_at(members.len().min(MEMBER_BATCH));
         let query = Query::new().with("name", name).list("ids", first);
-        let created = self
+        let created = match self
             .mutate(
                 format!(
                     "create the collection \"{name}\" with {} items",
@@ -102,7 +141,19 @@ impl Client {
                 ),
                 Mutation::post("/Collections", query).retry(Retry::UnlessSent),
             )
-            .await?;
+            .await
+        {
+            Ok(created) => created,
+            Err(error) => {
+                if error
+                    .status()
+                    .is_some_and(|status| status.is_client_error())
+                {
+                    self.inner.owned.abandon(&folder, self.scope())?;
+                }
+                return Err(error);
+            }
+        };
         let id = match created {
             Some(fetched) => {
                 let created: CreatedCollection = decode("/Collections", &fetched.body)?;
@@ -331,9 +382,8 @@ impl Client {
     }
 }
 
-fn folder_key(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
+fn jellyfin_folder(name: &str) -> String {
+    name.chars()
         .map(|c| {
             if c < ' ' || "\"<>|:*?\\/".contains(c) {
                 ' '
@@ -341,15 +391,18 @@ fn folder_key(name: &str) -> String {
                 c
             }
         })
-        .collect();
-    cleaned
+        .collect()
+}
+
+fn folder_key(name: &str) -> String {
+    jellyfin_folder(name)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
 }
 
-pub(super) fn folder_of_path(path: &str) -> String {
+fn folder_of_path(path: &str) -> String {
     folder_key(folder_name(path))
 }
 
@@ -359,13 +412,5 @@ fn folder_name(path: &str) -> &str {
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or_default();
-    match folder.len().checked_sub(FOLDER_SUFFIX.len()) {
-        Some(cut)
-            if folder.is_char_boundary(cut)
-                && folder[cut..].eq_ignore_ascii_case(FOLDER_SUFFIX) =>
-        {
-            &folder[..cut]
-        }
-        _ => folder,
-    }
+    folder.strip_suffix(FOLDER_SUFFIX).unwrap_or(folder)
 }
