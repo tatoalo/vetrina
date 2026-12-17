@@ -73,7 +73,7 @@ fn classify_answers_cannot_reach_unlisted_titles() {
 #[test]
 fn shelf_answers_keep_only_valid_shelves() {
     let avoid: HashSet<String> = ["snow days".to_owned(), "christmas".to_owned()].into();
-    let taken: HashSet<String> = ["weekly: their list".to_owned()].into();
+    let taken: HashSet<String> = ["weekly their list".to_owned()].into();
     let rules = Rules {
         count: 2,
         min: 3,
@@ -84,9 +84,9 @@ fn shelf_answers_keep_only_valid_shelves() {
     };
     let answer = json!({ "shelves": [
         { "name": "Snow Days", "titles": [1, 2, 3] },
-        { "name": "Their List", "titles": [1, 2, 3] },
+        { "name": "Their: List", "titles": [1, 2, 3] },
         { "name": "Too Small", "titles": [1, 1, 2, 0, 99] },
-        { "name": "  \"Night   Owls\" ", "titles": [5, 5, 4, 3, 2, 1, 6] },
+        { "name": "  \"Night / Owls?\" ", "titles": [5, 5, 4, 3, 2, 1, 6] },
         { "name": "night owls", "titles": [1, 2, 3] },
         { "name": "", "titles": [1, 2, 3] },
         { "name": "Second", "titles": [1, 2, 3] },

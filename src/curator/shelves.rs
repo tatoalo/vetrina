@@ -19,6 +19,7 @@ const NAME_CHARS: usize = 40;
 const NAME_LIMIT: usize = 60;
 const HISTORY: usize = 16;
 const WEEK_SECS: i64 = 7 * 24 * 3600;
+const FOLDER_UNSAFE: [char; 9] = ['"', '<', '>', '|', ':', '*', '?', '\\', '/'];
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -72,19 +73,12 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
     let seed = ctx.now().timestamp().as_second().div_euclid(WEEK_SECS);
     let sample = sample(&items, config.shelf_catalogue_limit, seed);
 
-    let ours: HashSet<CollectionId> = state
-        .current
-        .iter()
-        .chain(&state.retired)
-        .map(|shelf| shelf.id)
-        .collect();
     let taken: HashSet<String> = ctx
         .jellyfin()
         .collections()
         .await?
-        .into_iter()
-        .filter(|collection| !ours.contains(&collection.id))
-        .map(|collection| collection.name.trim().to_lowercase())
+        .iter()
+        .map(|collection| fold(&collection.name))
         .collect();
     let mut avoid: Vec<&str> = state.history.iter().map(String::as_str).collect();
     avoid.extend(
@@ -94,7 +88,7 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
             .iter()
             .map(|season| season.name.as_str()),
     );
-    let avoid_set: HashSet<String> = avoid.iter().map(|name| name.to_lowercase()).collect();
+    let avoid_set: HashSet<String> = avoid.iter().map(|name| fold(name)).collect();
     let rules = Rules {
         count: config.shelf_count,
         min: config.shelf_min_titles,
@@ -253,7 +247,7 @@ fn system_prompt(rules: &Rules, language: &str, avoid: &[&str]) -> String {
         "You are the editor of a streaming service's home screen. From the catalogue, build {count} themed shelves, \
 the rows a streaming service shows such as \"Rainy Day Mysteries\" or \"Feel-Good Family Nights\".
 Rules:
-- Give each shelf a short, catchy name in {language} of at most {NAME_CHARS} characters.
+- Give each shelf a short, catchy name in {language} of at most {NAME_CHARS} characters, without any of these characters: \" < > | : * ? \\ /
 - Put between {min} and {max} titles from the catalogue on each shelf, chosen because they truly share its theme.
 - Make the shelves differ from each other: mix moods, settings, eras, subjects and styles rather than plain genres.
 - Refer to titles only by their index.
@@ -324,8 +318,8 @@ pub(super) fn read_answer(
             problems.push("a shelf has no name".to_owned());
             continue;
         };
-        let lower = name.to_lowercase();
-        let full = format!("{}{name}", rules.prefix).trim().to_lowercase();
+        let lower = fold(&name);
+        let full = fold(&format!("{}{name}", rules.prefix));
         if rules.avoid.contains(&lower) || rules.taken.contains(&full) || names.contains(&lower) {
             problems.push(format!("the name \"{name}\" is already in use"));
             continue;
@@ -365,8 +359,18 @@ pub(super) fn read_answer(
     Ok(shelves)
 }
 
+fn fold(name: &str) -> String {
+    words(name).join(" ").to_lowercase()
+}
+
+fn words(text: &str) -> Vec<&str> {
+    text.split(|c: char| c.is_whitespace() || c.is_control() || FOLDER_UNSAFE.contains(&c))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
 pub(super) fn clean_name(raw: &str) -> String {
-    let name = catalogue::clean(raw);
+    let name = words(raw).join(" ");
     let name = name
         .trim_matches(|c: char| {
             matches!(
