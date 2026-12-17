@@ -40,7 +40,7 @@ fn candidate(
 }
 
 #[test]
-fn pools_rank_by_language_then_weighted_score_and_rotate_past_jellyfins_pick() {
+fn pools_filter_and_rank_candidates_and_rotate_past_jellyfins_pick() {
     let languages = ["en".to_owned(), String::new()];
     let rules = Rules {
         languages: &languages,
@@ -67,12 +67,12 @@ fn pools_rank_by_language_then_weighted_score_and_rotate_past_jellyfins_pick() {
     let urls: Vec<&str> = pool.posters.iter().map(|p| p.url.as_str()).collect();
     assert_eq!(
         urls,
-        ["liked", "popular", "pick", "tie-a", "tie-b", "textless"]
+        ["liked", "popular", "textless", "pick", "tie-b", "tie-a"]
     );
-    assert_eq!(pool.jellyfin_pick, Some(2));
-    assert_eq!(pool.next(None).map(|p| p.url.as_str()), Some("tie-a"));
+    assert_eq!(pool.jellyfin_pick, Some(3));
+    assert_eq!(pool.next(None).map(|p| p.url.as_str()), Some("tie-b"));
     assert_eq!(
-        pool.next(Some("textless")).map(|p| p.url.as_str()),
+        pool.next(Some("tie-a")).map(|p| p.url.as_str()),
         Some("liked")
     );
     assert_eq!(
@@ -86,6 +86,59 @@ fn pools_rank_by_language_then_weighted_score_and_rotate_past_jellyfins_pick() {
         Timestamp::UNIX_EPOCH,
     );
     assert_eq!(lonely.next(None), None);
+}
+
+#[test]
+fn pools_mix_providers_in_turns_and_share_the_first_two_languages_three_to_one() {
+    let languages = ["en".to_owned(), String::new(), "it".to_owned()];
+    let rules = Rules {
+        languages: &languages,
+        min_width: 600,
+        size: 10,
+    };
+    let image =
+        |url: &str, language: &str, provider: &str, rating: Option<f64>, votes: Option<i32>| {
+            RemoteImage {
+                provider: Some(provider.into()),
+                community_rating: rating,
+                vote_count: votes,
+                ..candidate(url, Some(language), (1000, 1500), (0.0, 0))
+            }
+        };
+    let mut small = image("tvdb-small", "it", "TheTVDB", None, None);
+    small.width = Some(680);
+    small.height = Some(1000);
+    let candidates = vec![
+        image("it-tmdb-1", "it", "TheMovieDb", Some(6.0), Some(4)),
+        small,
+        image("en-tmdb-low", "en", "TheMovieDb", Some(9.0), Some(1)),
+        image("en-fanart-few", "en", "Fanart", Some(3.0), None),
+        image("en-tmdb-high", "en", "TheMovieDb", Some(7.0), Some(40)),
+        image("tl-tmdb", "", "TheMovieDb", Some(8.0), Some(10)),
+        image("en-fanart-many", "en", "Fanart", Some(12.0), None),
+        image("tl-fanart-1", "", "Fanart", None, None),
+        image("en-tmdb-mid", "en", "TheMovieDb", Some(6.0), Some(20)),
+        image("it-tvdb-big", "it", "TheTVDB", None, None),
+        image("tl-fanart-2", "", "Fanart", Some(2.0), None),
+        image("it-tmdb-2", "it", "TheMovieDb", Some(6.0), Some(4)),
+    ];
+    let pool = Pool::build(candidates, rules, Timestamp::UNIX_EPOCH);
+    let urls: Vec<&str> = pool.posters.iter().map(|p| p.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        [
+            "en-tmdb-high",
+            "en-fanart-many",
+            "en-tmdb-mid",
+            "tl-fanart-2",
+            "en-fanart-few",
+            "en-tmdb-low",
+            "tl-tmdb",
+            "tl-fanart-1",
+            "it-tmdb-1",
+            "it-tvdb-big",
+        ]
+    );
 }
 
 fn title(id: u32, tag: Option<&str>, held: bool) -> Title {
