@@ -31,6 +31,10 @@ pub enum Error {
     MissingLibraries(Vec<String>),
     #[error("library `{0}` is not allow-listed")]
     UnknownLibrary(String),
+    #[error(
+        "Jellyfin put \"{name}\" into the existing collection {id} instead of creating a new one; vetrina did not take it over, check that collection by hand"
+    )]
+    Collided { id: ItemId, name: String },
     #[error("unsupported request: {0}")]
     Unsupported(&'static str),
     #[error(transparent)]

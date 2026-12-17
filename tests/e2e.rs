@@ -300,18 +300,21 @@ async fn exercise_collection(
 }
 
 const CLOCK_RESOLUTION: Duration = Duration::from_millis(1100);
+const SAVE_SETTLE: Duration = Duration::from_secs(3);
 
 #[tokio::test]
 async fn hand_recreated_collection_is_not_owned() {
     let server = require_server!();
     let scratch = Scratch::new("recreated");
     let client = connect(&server, &server.libraries, Mode::Live, &scratch).await;
-    let movie = scan_all(&client)
+    let movies: Vec<ItemId> = scan_all(&client)
         .await
         .into_iter()
-        .find(|item| item.kind == ItemKind::Movie)
-        .expect("a movie")
-        .id;
+        .filter(|item| item.kind == ItemKind::Movie)
+        .map(|item| item.id)
+        .take(2)
+        .collect();
+    let (movie, other) = (movies[0], movies[1]);
     let name = format!("vetrina-test-foundation-recreated-{}", std::process::id());
     let ours = client
         .create_collection(&name, &[movie])
@@ -327,6 +330,31 @@ async fn hand_recreated_collection_is_not_owned() {
     raw.delete(theirs, &client).await;
     assert_eq!(theirs, ours.item_id(), "Jellyfin reused the id");
     outcome.expect("vetrina left the hand-made collection alone");
+
+    let picks = format!("vetrina-test-foundation-hijack-{}", std::process::id());
+    let person = raw.create(&format!("{picks}: Picks"), movie).await;
+    let hijack = client
+        .create_collection(&format!("{picks}? Picks"), &[other])
+        .await;
+    let kept = client
+        .item(person)
+        .await
+        .expect("lookup")
+        .map(|item| item.name);
+    let members: Vec<ItemId> = client
+        .collection_members(CollectionId::new(person))
+        .await
+        .expect("members")
+        .into_iter()
+        .map(|member| member.id)
+        .collect();
+    raw.delete(person, &client).await;
+    assert!(
+        matches!(hijack, Err(Error::Refused(Refusal::NameTaken { .. }))),
+        "{hijack:?}"
+    );
+    assert_eq!(kept, Some(format!("{picks}: Picks")));
+    assert_eq!(members, [movie]);
 }
 
 async fn refuses_everything(client: &Client, id: ItemId, movie: ItemId) -> Result<(), String> {
@@ -390,6 +418,7 @@ impl Raw {
     }
 
     async fn delete(&self, id: ItemId, client: &Client) {
+        tokio::time::sleep(SAVE_SETTLE).await;
         for _ in 0..5 {
             let request = self
                 .http

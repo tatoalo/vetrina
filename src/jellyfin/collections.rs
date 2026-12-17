@@ -1,8 +1,9 @@
 use std::time::Duration;
 
-use tracing::{info, warn};
+use serde::de::DeserializeOwned;
+use tracing::{error, info, warn};
 
-use super::types::{CreatedCollection, QueryResult};
+use super::types::{CreatedCollection, Listed, QueryResult};
 use super::{Client, Error, ItemSummary, Mutation, Query, Refusal, decode};
 use crate::http::Retry;
 use crate::model::{CollectionId, ItemId, ItemKind};
@@ -10,6 +11,7 @@ use crate::model::{CollectionId, ItemId, ItemKind};
 const MEMBER_BATCH: usize = 100;
 const DELETE_ATTEMPTS: u32 = 3;
 const DELETE_SETTLE: Duration = Duration::from_secs(1);
+const FOLDER_SUFFIX: &str = " [boxset]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collection {
@@ -20,21 +22,27 @@ pub struct Collection {
 
 impl Client {
     pub async fn collections(&self) -> Result<Vec<Collection>, Error> {
+        Ok(self
+            .boxsets()
+            .await?
+            .into_iter()
+            .map(|listed| Collection {
+                id: CollectionId::new(listed.id),
+                owned: self.inner.owned.matches(listed.id, listed.date_created),
+                name: listed.name,
+            })
+            .collect())
+    }
+
+    async fn boxsets(&self) -> Result<Vec<Listed>, Error> {
         let query = Query::new()
             .with("includeItemTypes", ItemKind::BoxSet)
             .with("recursive", true)
-            .with("fields", "DateCreated")
+            .with("fields", "Path,DateCreated")
             .with("sortBy", "SortName");
-        let boxsets = self.all_summaries(query).await?;
-        Ok(boxsets
-            .into_iter()
-            .filter(|summary| summary.kind == ItemKind::BoxSet)
-            .map(|summary| Collection {
-                id: CollectionId::new(summary.id),
-                owned: self.inner.owned.matches(summary.id, summary.date_created),
-                name: summary.name,
-            })
-            .collect())
+        let mut listed: Vec<Listed> = self.all_pages(query).await?;
+        listed.retain(|listed| listed.kind == ItemKind::BoxSet);
+        Ok(listed)
     }
 
     pub async fn collection_members(&self, id: CollectionId) -> Result<Vec<ItemSummary>, Error> {
@@ -42,7 +50,7 @@ impl Client {
             return Ok(Vec::new());
         }
         let user = self.user().await?;
-        self.all_summaries(Query::new().with("parentId", id).with("userId", user))
+        self.all_pages(Query::new().with("parentId", id).with("userId", user))
             .await
     }
 
@@ -55,12 +63,12 @@ impl Client {
         if name.is_empty() {
             return Err(Error::Unsupported("collection names must not be empty"));
         }
-        if self
-            .collections()
-            .await?
-            .iter()
-            .any(|existing| existing.name.trim().eq_ignore_ascii_case(name))
-        {
+        let existing = self.boxsets().await?;
+        let folder = folder_key(name);
+        if existing.iter().any(|listed| {
+            listed.name.trim().eq_ignore_ascii_case(name)
+                || listed.path.as_deref().map(folder_of_path) == Some(folder.clone())
+        }) {
             return Err(Refusal::NameTaken {
                 name: name.to_owned(),
             }
@@ -81,6 +89,17 @@ impl Client {
         let id = match created {
             Some(fetched) => {
                 let created: CreatedCollection = decode("/Collections", &fetched.body)?;
+                if existing.iter().any(|listed| listed.id == created.id) {
+                    error!(
+                        id = %created.id,
+                        name,
+                        "Jellyfin reused an existing collection for a new one; it is not taken over"
+                    );
+                    return Err(Error::Collided {
+                        id: created.id,
+                        name: name.to_owned(),
+                    });
+                }
                 let at = self
                     .item(created.id)
                     .await?
@@ -207,7 +226,7 @@ impl Client {
         Ok(())
     }
 
-    async fn all_summaries(&self, query: Query) -> Result<Vec<ItemSummary>, Error> {
+    async fn all_pages<T: DeserializeOwned>(&self, query: Query) -> Result<Vec<T>, Error> {
         let limit = self.page_size();
         let mut summaries = Vec::new();
         loop {
@@ -218,7 +237,7 @@ impl Client {
                 .with("enableTotalRecordCount", false)
                 .with("enableImages", false)
                 .with("enableUserData", false);
-            let result: QueryResult<ItemSummary> = self.get_json("/Items", page).await?;
+            let result: QueryResult<T> = self.get_json("/Items", page).await?;
             let received = result.items.len();
             summaries.extend(result.items);
             if u32::try_from(received).unwrap_or(u32::MAX) < limit {
@@ -226,4 +245,40 @@ impl Client {
             }
         }
     }
+}
+
+fn folder_key(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c < ' ' || "\"<>|:*?\\/".contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn folder_of_path(path: &str) -> String {
+    let folder = path
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    let base = match folder.len().checked_sub(FOLDER_SUFFIX.len()) {
+        Some(cut)
+            if folder.is_char_boundary(cut)
+                && folder[cut..].eq_ignore_ascii_case(FOLDER_SUFFIX) =>
+        {
+            &folder[..cut]
+        }
+        _ => folder,
+    };
+    folder_key(base)
 }
