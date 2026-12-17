@@ -20,11 +20,26 @@ schedule = "30 4 * * *"
 [seasons]
 enabled = false
 schedule = "0 5 * * *"
+min_confidence = 0.7
+min_items = 3
+list_cache_hours = 24
 
 [[seasons.season]]
 key = "christmas"
 name = "Christmas"
 hint = "Christmas and winter holiday films: Santa, snow, family gatherings, end of year"
+window = "12-01..01-06"
+lists = [8113]
+tags = ["christmas"]
+include = ["Die Hard (1988)"]
+exclude = ["Gremlins 2: The New Batch"]
+
+[[seasons.season]]
+key = "easter"
+name = "Easter"
+hint = "Easter and spring films: bunnies, egg hunts, Holy Week, Passover"
+window = "easter-14..easter+1"
+tags = ["easter", "easter bunny"]
 
 [curator]
 enabled = false
