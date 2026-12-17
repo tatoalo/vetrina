@@ -122,7 +122,10 @@ impl Client {
             .list("ids", ids)
             .list(
                 "fields",
-                fields.iter().map(|field| field.api_name()).chain(["Path"]),
+                fields
+                    .iter()
+                    .map(|field| field.api_name())
+                    .chain(["Path", "DateCreated"]),
             )
             .with("enableTotalRecordCount", false)
             .with("enableUserData", false);

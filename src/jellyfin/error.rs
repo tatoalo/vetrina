@@ -43,6 +43,8 @@ pub enum Refusal {
     NotACollection { id: ItemId, kind: ItemKind },
     #[error("collection \"{name}\" ({id}) was not created by vetrina")]
     NotOwned { id: ItemId, name: String },
+    #[error("collection {id} does not exist")]
+    Missing { id: ItemId },
     #[error("{id} is not inside an allow-listed library")]
     OutOfScope { id: ItemId },
     #[error("a collection named \"{name}\" already exists")]

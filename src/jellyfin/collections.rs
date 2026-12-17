@@ -23,18 +23,16 @@ impl Client {
         let query = Query::new()
             .with("includeItemTypes", ItemKind::BoxSet)
             .with("recursive", true)
+            .with("fields", "DateCreated")
             .with("sortBy", "SortName");
         let boxsets = self.all_summaries(query).await?;
         Ok(boxsets
             .into_iter()
             .filter(|summary| summary.kind == ItemKind::BoxSet)
-            .map(|summary| {
-                let id = CollectionId::new(summary.id);
-                Collection {
-                    id,
-                    name: summary.name,
-                    owned: self.owns(id),
-                }
+            .map(|summary| Collection {
+                id: CollectionId::new(summary.id),
+                owned: self.inner.owned.matches(summary.id, summary.date_created),
+                name: summary.name,
             })
             .collect())
     }
@@ -83,7 +81,14 @@ impl Client {
         let id = match created {
             Some(fetched) => {
                 let created: CreatedCollection = decode("/Collections", &fetched.body)?;
-                self.inner.owned.insert(created.id)?;
+                let at = self
+                    .item(created.id)
+                    .await?
+                    .and_then(|item| item.date_created)
+                    .ok_or(Error::Unsupported(
+                        "Jellyfin did not report when the new collection was created",
+                    ))?;
+                self.inner.owned.insert(created.id, at)?;
                 CollectionId::new(created.id)
             }
             None => CollectionId::new(self.next_placeholder()),
@@ -97,6 +102,7 @@ impl Client {
         id: CollectionId,
         members: &[ItemId],
     ) -> Result<(), Error> {
+        self.ensure_owned(id).await?;
         self.ensure_writable(members).await?;
         self.add_members(id, members).await
     }
@@ -106,6 +112,7 @@ impl Client {
         id: CollectionId,
         members: &[ItemId],
     ) -> Result<(), Error> {
+        self.ensure_owned(id).await?;
         for batch in members.chunks(MEMBER_BATCH) {
             self.mutate(
                 format!("remove {} items from the collection {id}", batch.len()),
@@ -139,7 +146,7 @@ impl Client {
             }
             .into());
         }
-        if !self.owns(id) {
+        if !self.owns_item(&item) {
             return Err(Refusal::NotOwned {
                 id: item_id,
                 name: item.name,
@@ -162,8 +169,15 @@ impl Client {
                     self.inner.owned.remove(item_id)?;
                     return Ok(());
                 }
-                Some(again) if again.kind == ItemKind::BoxSet => {
+                Some(again) if self.owns_item(&again) => {
                     warn!("the collection {id} came back after a delete; deleting it again");
+                }
+                Some(again) if again.kind == ItemKind::BoxSet => {
+                    return Err(Refusal::NotOwned {
+                        id: item_id,
+                        name: again.name,
+                    }
+                    .into());
                 }
                 Some(again) => {
                     return Err(Refusal::NotACollection {

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use vetrina::config::{BaseUrl, HttpConfig};
 use vetrina::http::Http;
@@ -295,6 +296,114 @@ async fn exercise_collection(
     match client.delete_collection(CollectionId::new(movies[0])).await {
         Err(Error::Refused(Refusal::NotACollection { .. })) => Ok(()),
         other => Err(format!("deleting a movie was not refused: {other:?}")),
+    }
+}
+
+const CLOCK_RESOLUTION: Duration = Duration::from_millis(1100);
+
+#[tokio::test]
+async fn hand_recreated_collection_is_not_owned() {
+    let server = require_server!();
+    let scratch = Scratch::new("recreated");
+    let client = connect(&server, &server.libraries, Mode::Live, &scratch).await;
+    let movie = scan_all(&client)
+        .await
+        .into_iter()
+        .find(|item| item.kind == ItemKind::Movie)
+        .expect("a movie")
+        .id;
+    let name = format!("vetrina-test-foundation-recreated-{}", std::process::id());
+    let ours = client
+        .create_collection(&name, &[movie])
+        .await
+        .expect("create");
+    assert!(client.owns(ours).await.expect("owns"));
+
+    let raw = Raw::new(&server);
+    raw.delete(ours.item_id(), &client).await;
+    tokio::time::sleep(CLOCK_RESOLUTION).await;
+    let theirs = raw.create(&name, movie).await;
+    let outcome = refuses_everything(&client, theirs, movie).await;
+    raw.delete(theirs, &client).await;
+    assert_eq!(theirs, ours.item_id(), "Jellyfin reused the id");
+    outcome.expect("vetrina left the hand-made collection alone");
+}
+
+async fn refuses_everything(client: &Client, id: ItemId, movie: ItemId) -> Result<(), String> {
+    let collection = CollectionId::new(id);
+    let not_owned = |outcome: Result<(), Error>, what: &str| match outcome {
+        Err(Error::Refused(Refusal::NotOwned { .. })) => Ok(()),
+        other => Err(format!("{what} was not refused: {other:?}")),
+    };
+    if client.owns(collection).await.map_err(|e| e.to_string())? {
+        return Err("owns() claims the hand-made collection".into());
+    }
+    let listed = client.collections().await.map_err(|e| e.to_string())?;
+    if listed
+        .iter()
+        .any(|entry| entry.id == collection && entry.owned)
+    {
+        return Err("collections() lists the hand-made collection as owned".into());
+    }
+    not_owned(client.add_to_collection(collection, &[movie]).await, "add")?;
+    not_owned(
+        client.remove_from_collection(collection, &[movie]).await,
+        "remove",
+    )?;
+    not_owned(client.delete_collection(collection).await, "delete")?;
+    match client.item(id).await.map_err(|e| e.to_string())? {
+        Some(item) if item.kind == ItemKind::BoxSet => Ok(()),
+        other => Err(format!("the hand-made collection is gone: {other:?}")),
+    }
+}
+
+struct Raw {
+    http: Http,
+    url: BaseUrl,
+    auth: String,
+}
+
+impl Raw {
+    fn new(server: &Server) -> Self {
+        Self {
+            http: Http::new(&HttpConfig::default()).expect("http client"),
+            url: server.url.clone(),
+            auth: format!("MediaBrowser Token=\"{}\"", server.api_key.expose()),
+        }
+    }
+
+    async fn create(&self, name: &str, member: ItemId) -> ItemId {
+        let url = reqwest::Url::parse_with_params(
+            &self.url.join("/Collections"),
+            [("name", name.to_owned()), ("ids", member.to_string())],
+        )
+        .expect("url");
+        let request = self
+            .http
+            .client()
+            .post(url)
+            .header("Authorization", &self.auth);
+        let fetched = self.http.fetch(request).await.expect("create by hand");
+        assert!(fetched.status.is_success(), "{}", fetched.status);
+        let created: serde_json::Value = serde_json::from_slice(&fetched.body).expect("json");
+        ItemId::parse(created["Id"].as_str().expect("Id")).expect("id")
+    }
+
+    async fn delete(&self, id: ItemId, client: &Client) {
+        for _ in 0..5 {
+            let request = self
+                .http
+                .client()
+                .delete(self.url.join(&format!("/Items/{id}")))
+                .header("Authorization", &self.auth);
+            let fetched = self.http.fetch(request).await.expect("delete by hand");
+            assert!(fetched.status.is_success(), "{}", fetched.status);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if client.item(id).await.expect("lookup").is_none() {
+                return;
+            }
+        }
+        panic!("{id} survived five deletes");
     }
 }
 
