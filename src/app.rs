@@ -21,7 +21,15 @@ pub struct App {
 
 impl App {
     pub fn new(config: Config, jellyfin_api_key: Secret, secrets: Secrets) -> anyhow::Result<Self> {
-        let http = Http::new(&config.http)?;
+        let http = Http::new(&config.http)?.with_secrets(
+            [
+                Some(&jellyfin_api_key),
+                secrets.mdblist_api_key().ok(),
+                secrets.llm_api_key(),
+            ]
+            .into_iter()
+            .flatten(),
+        );
         let state = StateStore::open(&config.state_dir)?;
         let jobs = registry(&config)?;
         Ok(Self {

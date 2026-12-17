@@ -214,7 +214,7 @@ impl Client {
         .map_err(|_| Error::Unsupported("the API key cannot be sent in a header"))?;
         auth.set_sensitive(true);
         let transport = Transport {
-            http,
+            http: http.with_secrets([&settings.api_key]),
             base: settings.url,
             auth,
             permits: Semaphore::new(settings.concurrency.max(1)),
