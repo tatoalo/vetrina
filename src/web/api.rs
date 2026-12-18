@@ -64,7 +64,7 @@ impl View<'_> {
                     "version": server.version,
                 })
             }
-            Err(error) => json!({ "reachable": false, "error": error }),
+            Err(error) => json!({ "reachable": false, "error": self.web.http.redact_text(error) }),
         }
     }
 
@@ -243,7 +243,7 @@ pub(super) async fn overview(web: &Web) -> Result<Value, Fault> {
                 "enabled": job.enabled,
                 "schedule": job.schedule.as_ref().map(Schedule::as_str),
                 "next_run": next,
-                "last_run": last.map(|run| run_json(run, &snap, view.tz, false)),
+                "last_run": last.map(|run| run_json(run, &snap, web, false)),
             })
         })
         .collect();
@@ -398,14 +398,13 @@ pub(super) async fn activity(web: &Web, query: &str) -> Result<Value, Fault> {
     let number = |name| param(query, name).and_then(|value| value.parse::<usize>().ok());
     let offset = number("offset").unwrap_or(0);
     let limit = number("limit").unwrap_or(PAGE).clamp(1, MAX_PAGE);
-    let tz = web.config.timezone.tz();
     let runs: Vec<Value> = journal
         .runs
         .iter()
         .rev()
         .skip(offset)
         .take(limit)
-        .map(|run| run_json(run, &snap, tz, true))
+        .map(|run| run_json(run, &snap, web, true))
         .collect();
     Ok(json!({
         "total": journal.runs.len(),
@@ -589,10 +588,10 @@ pub(super) async fn title(web: &Web, id: ItemId) -> Result<Value, Fault> {
     Ok(value)
 }
 
-fn run_json(run: &Run, snap: &Snapshot, tz: &TimeZone, full: bool) -> Value {
+fn run_json(run: &Run, snap: &Snapshot, web: &Web, full: bool) -> Value {
     let mut value = json!({
         "job": run.job,
-        "started": stamp(run.started, tz),
+        "started": stamp(run.started, web.config.timezone.tz()),
         "duration_secs": run.millis as f64 / 1000.0,
         "dry_run": run.dry_run,
         "trigger": run.trigger,
@@ -608,7 +607,12 @@ fn run_json(run: &Run, snap: &Snapshot, tz: &TimeZone, full: bool) -> Value {
             .collect();
         fields.insert("changes".into(), changes.into());
         fields.insert("cut".into(), run.cut.into());
-        fields.insert("errors".into(), json!(run.errors));
+        let errors: Vec<String> = run
+            .errors
+            .iter()
+            .map(|error| web.http.redact_text(error))
+            .collect();
+        fields.insert("errors".into(), errors.into());
         fields.insert("errors_cut".into(), run.errors_cut.into());
     }
     value

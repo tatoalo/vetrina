@@ -156,11 +156,11 @@ pub(crate) struct Web {
 impl Web {
     pub(crate) fn new(app: &App, dry_run: bool) -> anyhow::Result<Self> {
         let config = app.shared_config();
-        let http = Http::new(&HttpConfig {
+        let http = app.redacting(Http::new(&HttpConfig {
             timeout_secs: config.http.timeout_secs.min(UPSTREAM_TIMEOUT_SECS),
             connect_timeout_secs: config.http.connect_timeout_secs.min(UPSTREAM_CONNECT_SECS),
             retries: 0,
-        })?;
+        })?);
         let remote = reqwest::Client::builder()
             .tls_backend_preconfigured(tls_config()?)
             .user_agent(format!("vetrina/{}", crate::VERSION))
@@ -198,9 +198,9 @@ impl Web {
             let uri = request.uri();
             self.route(uri.path(), uri.query().unwrap_or(""), request.headers())
                 .await
-                .unwrap_or_else(Fault::into_response)
+                .unwrap_or_else(|fault| fault.into_response(&self.http))
         } else {
-            let mut refused = Fault::Method.into_response();
+            let mut refused = Fault::Method.into_response(&self.http);
             refused
                 .headers_mut()
                 .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
@@ -292,7 +292,7 @@ impl Fault {
         Self::State(format!("cannot read vetrina's state: {error}"))
     }
 
-    fn into_response(self) -> Response<Body> {
+    fn into_response(self, http: &Http) -> Response<Body> {
         let (status, message) = match self {
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".to_owned()),
             Self::Method => (
@@ -304,7 +304,7 @@ impl Fault {
             Self::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             Self::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
         };
-        let mut response = json(json!({ "error": message }));
+        let mut response = json(json!({ "error": http.redact_text(&message) }));
         *response.status_mut() = status;
         response
     }

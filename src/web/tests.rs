@@ -9,18 +9,23 @@ use serde_json::{Value, json};
 use super::{Body, CSP, Web};
 use crate::app::App;
 use crate::config::Config;
+use crate::journal::JOURNAL_FILE;
 use crate::posters::store::fnv;
 use crate::secret::{Secret, Secrets};
 use crate::state::StateStore;
-use crate::testkit::TempDir;
+use crate::testkit::{MockServer, Reply, TempDir};
 
 fn web(dir: &TempDir) -> Web {
+    web_at(dir, "http://127.0.0.1:9", Secrets::default())
+}
+
+fn web_at(dir: &TempDir, jellyfin: &str, secrets: Secrets) -> Web {
     let text = format!(
-        "state_dir = {:?}\n[jellyfin]\nurl = \"http://127.0.0.1:9\"\nlibraries = [\"Movies\"]\n",
+        "state_dir = {:?}\n[jellyfin]\nurl = {jellyfin:?}\nlibraries = [\"Movies\"]\n",
         dir.path()
     );
     let config = Config::from_toml(&text, Path::new("test.toml")).expect("config");
-    let app = App::new(config, Secret::new("test-key"), Secrets::default()).expect("app");
+    let app = App::new(config, Secret::new("test-key"), secrets).expect("app");
     Web::new(&app, false).expect("web")
 }
 
@@ -107,4 +112,40 @@ async fn remote_posters_come_only_from_addresses_in_state() {
     assert_eq!(malformed.status(), StatusCode::NOT_FOUND);
     let plain_http = send(&web, Method::GET, &path(known)).await;
     assert_eq!(plain_http.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn error_texts_never_carry_a_secret() {
+    let leaked = "llm-secret-value";
+    let jellyfin = MockServer::start(move |_| {
+        Reply::json(json!({ "title": "Unauthorized", "detail": format!("token {leaked} refused") }))
+            .with_status(500)
+    })
+    .await;
+    let dir = TempDir::new();
+    let state = StateStore::open(dir.path()).expect("state");
+    let journal = json!({
+        "runs": [{
+            "job": "posters",
+            "started": "2026-12-18T03:30:00Z",
+            "millis": 10,
+            "trigger": "scheduled",
+            "errors": [format!("the assistant answered with {leaked}")]
+        }]
+    });
+    state.save(JOURNAL_FILE, &journal).expect("journal");
+    let web = web_at(
+        &dir,
+        jellyfin.url(),
+        Secrets::new(None, Some(Secret::new(leaked))),
+    );
+    for uri in [
+        "/api/overview",
+        "/api/activity",
+        "/img/poster/20000000000000000000000000000001",
+    ] {
+        let answer = body(send(&web, Method::GET, uri).await).await.to_string();
+        assert!(answer.contains("[redacted]"), "{uri}: {answer}");
+        assert!(!answer.contains(leaked), "{uri}: {answer}");
+    }
 }

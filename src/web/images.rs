@@ -18,7 +18,8 @@ const IMAGE_TYPES: [&str; 5] = [
     "image/gif",
     "image/avif",
 ];
-const ON_DISPLAY_CACHE: &str = "private, max-age=86400";
+const TAGGED_CACHE: &str = "private, max-age=31536000, immutable";
+const UNTAGGED_CACHE: &str = "private, max-age=300";
 const ORIGINAL_CACHE: &str = "private, max-age=86400";
 const REMOTE_CACHE: &str = "private, max-age=604800, immutable";
 
@@ -50,7 +51,12 @@ pub(super) async fn poster(web: &Web, id: ItemId, query: &str) -> Result<Respons
     if image.bytes.len() > IMAGE_LIMIT {
         return Err(too_large());
     }
-    respond(&image.content_type, image.bytes, ON_DISPLAY_CACHE)
+    let cache = if param(query, "tag").is_some_and(|tag| !tag.is_empty()) {
+        TAGGED_CACHE
+    } else {
+        UNTAGGED_CACHE
+    };
+    respond(&image.content_type, image.bytes, cache)
 }
 
 pub(super) async fn original(web: &Web, id: ItemId) -> Result<Response<Body>, Fault> {

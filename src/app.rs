@@ -24,15 +24,7 @@ pub struct App {
 
 impl App {
     pub fn new(config: Config, jellyfin_api_key: Secret, secrets: Secrets) -> anyhow::Result<Self> {
-        let http = Http::new(&config.http)?.with_secrets(
-            [
-                Some(&jellyfin_api_key),
-                secrets.mdblist_api_key().ok(),
-                secrets.llm_api_key(),
-            ]
-            .into_iter()
-            .flatten(),
-        );
+        let http = with_known_secrets(Http::new(&config.http)?, &jellyfin_api_key, &secrets);
         let state = StateStore::open(&config.state_dir)?;
         let jobs = registry(&config)?;
         Ok(Self {
@@ -63,6 +55,10 @@ impl App {
 
     pub(crate) fn shared_config(&self) -> Arc<Config> {
         Arc::clone(&self.config)
+    }
+
+    pub(crate) fn redacting(&self, http: Http) -> Http {
+        with_known_secrets(http, &self.jellyfin_api_key, &self.secrets)
     }
 
     pub(crate) fn settings(&self) -> Settings {
@@ -133,4 +129,16 @@ impl App {
         report.duration = started.elapsed();
         report
     }
+}
+
+fn with_known_secrets(http: Http, jellyfin_api_key: &Secret, secrets: &Secrets) -> Http {
+    http.with_secrets(
+        [
+            Some(jellyfin_api_key),
+            secrets.mdblist_api_key().ok(),
+            secrets.llm_api_key(),
+        ]
+        .into_iter()
+        .flatten(),
+    )
 }
