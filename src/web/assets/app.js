@@ -56,6 +56,7 @@ const ICONS = {
   eye: "M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12zM12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z",
   search: "M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5 20 20",
   refresh: "M20 11a8 8 0 0 0-14.3-4.9L4 8M4 4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16M20 20v-4h-4",
+  x: "M6 6l12 12M18 6 6 18",
 };
 
 const good = new Map();
@@ -69,6 +70,7 @@ const poolNotes = new Map();
 const pools = { s: null, timer: 0, done: false, asked: false };
 const sheet = { el: null, opener: null, act: "", mode: "", parts: null };
 let lastPaint = null;
+let viewerFrom = null;
 let statusSig = "";
 let skew = 0;
 let overview = null;
@@ -356,6 +358,47 @@ function tile(p, name, cls) {
     h("span", { class: "tp", "aria-hidden": "true" }, p ? provider(p.provider) : "Unknown"),
     p && p.language != null ? h("span", { class: "tl", "aria-hidden": "true" }, language(p.language)) : null,
     size(p) ? h("span", { class: "tz", "aria-hidden": "true" }, size(p)) : null);
+}
+
+function zoom(p, label, inner) {
+  if (!p || !p.key) return inner;
+  const a = h("a", { class: "zoom", href: "img/remote/" + encodeURIComponent(p.key) + "?full=1", "aria-label": "Full size: " + label }, inner);
+  a.addEventListener("click", (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    showFull(p, label, a);
+  });
+  return a;
+}
+
+function showFull(p, label, opener) {
+  let el = document.getElementById("viewer");
+  if (!el) {
+    el = h("dialog", { id: "viewer", class: "viewer" });
+    el.addEventListener("click", (event) => {
+      if (event.target === el || event.target.tagName === "FIGURE") el.close();
+    });
+    el.addEventListener("close", () => {
+      el.replaceChildren();
+      if (viewerFrom && viewerFrom.isConnected) viewerFrom.focus();
+    });
+    document.body.append(el);
+  }
+  viewerFrom = opener;
+  el.setAttribute("aria-label", label);
+  const fig = h("figure", { class: "wait" });
+  const img = h("img", { alt: label, decoding: "async", src: "img/remote/" + encodeURIComponent(p.key) + "?full=1" });
+  img.addEventListener("load", () => fig.classList.remove("wait"));
+  img.addEventListener("error", () => {
+    fig.classList.remove("wait");
+    img.replaceWith(h("p", { class: "vfail" }, "The full-size poster could not be loaded."));
+  });
+  fig.append(img, h("figcaption", null, [describe(p), size(p)].filter(Boolean).join(" · ")));
+  const shut = h("button", { type: "button", class: "vclose", "aria-label": "Close" }, icon("x"));
+  shut.addEventListener("click", () => el.close());
+  el.replaceChildren(shut, fig);
+  if (!el.open) el.showModal();
+  shut.focus();
 }
 
 function original(id, name) {
@@ -771,6 +814,7 @@ function sourcesSection(v) {
     stackBar("On display now", shown, "poster"),
     originals ? note(plural(originals, "title still wears", "titles still wear") + " the poster it came with.") : null,
     stackBar("Waiting in the pools", v.mix.pools.providers, "poster"),
+    v.mix.aside ? h("p", { class: "note" }, h("strong", null, nf.format(v.mix.aside)), " " + (v.mix.aside === 1 ? "look-alike" : "look-alikes") + " set aside: copies of posters already in the pools.") : null,
     h("h3", { class: "sub-h" }, "Languages in the pools"),
     languageBars(v.mix.pools.languages),
     v.posters.languages && v.posters.languages.length ? note("Preferred, in order: " + v.posters.languages.map(language).join(", ")) : null,
@@ -1074,10 +1118,50 @@ function poolTile(p, i, name) {
   return h("li", { class: "pc" + (p.on_display ? " current" : "") },
     h("div", { class: "pp" },
       h("span", { class: "idx" }, String(i + 1)),
-      remote(p, "Pool poster " + (i + 1) + " for " + name),
+      zoom(p, "Pool poster " + (i + 1) + " for " + name, remote(p, "Pool poster " + (i + 1) + " for " + name)),
       flags.length ? h("p", { class: "flags" }, flags) : null),
     h("p", { class: "sub" }, describe(p)),
     size(p) ? h("p", { class: "sub dim" }, size(p)) : null);
+}
+
+function tight(p) {
+  return p && p.width && p.height ? p.width + "×" + p.height : "";
+}
+
+function lookAlikes(t, pool, name) {
+  const list = pool.aside || [];
+  if (!list.length) return null;
+  const at = new Map(pool.posters.map((p, i) => [p.key, i]));
+  const groups = new Map();
+  for (const a of list) {
+    if (!groups.has(a.alike)) groups.set(a.alike, []);
+    groups.get(a.alike).push(a);
+  }
+  const rank = (key) => (at.has(key) ? at.get(key) : 99);
+  const order = [...groups.entries()].sort((x, y) => y[1].length - x[1].length || rank(x[0]) - rank(y[0]));
+  const group = ([key, copies]) => {
+    const i = at.get(key);
+    const kept = i == null ? { key } : pool.posters[i];
+    const keptName = (i == null ? "The poster that stays" : "Pool poster " + (i + 1)) + " for " + name;
+    return h("li", { class: "lgroup" },
+      h("div", { class: "lkeep" },
+        h("div", { class: "pp" },
+          i == null ? null : h("span", { class: "idx" }, String(i + 1)),
+          zoom(kept, keptName, remote(kept, keptName)),
+          h("p", { class: "flags" }, chip("stays", "ok", "check"))),
+        tight(kept) ? h("p", { class: "sub" }, tight(kept)) : null),
+      h("div", null,
+        h("p", { class: "lhead" }, plural(copies.length, "copy", "copies") + " set aside"),
+        h("ol", { class: "lcopies" }, copies.slice().sort((a, b) => a.distance - b.distance).map((c, j) => {
+          const label = "Copy " + (j + 1) + " set aside, like " + keptName.charAt(0).toLowerCase() + keptName.slice(1);
+          return h("li", null, zoom(c, label, remote(c, label)), tight(c) ? h("p", { class: "sub" }, tight(c)) : null, c.provider ? h("p", { class: "sub dim" }, provider(c.provider)) : null);
+        }))));
+  };
+  const el = details("aside-" + t.id, plural(list.length, "look-alike", "look-alikes") + " set aside", h("div", null,
+    note("Copies of the same artwork are set aside, and the best one stays in the pool."),
+    h("ol", { class: "lgroups" }, order.map(group))), false);
+  el.classList.add("lookalikes");
+  return el;
 }
 
 function historyItem(e, name) {
@@ -1162,6 +1246,7 @@ function titleView(d, r) {
     if (!pool.usable) kids.push(note("This pool is due for a refresh: the next run looks the posters up again before it picks one.", "warnnote"));
     if (["held", "kept", "no_poster"].includes(t.state)) kids.push(note("vetrina does not rotate this title (" + (STATES[t.state] || t.state).toLowerCase() + ")."));
     kids.push(h("ol", { class: "prints pool" }, pool.posters.map((p, i) => poolTile(p, i, name))));
+    kids.push(lookAlikes(t, pool, name));
     return h("div", null, kids);
   }, canAct() ? () => {
     const ic = icon("refresh");
@@ -1343,7 +1428,8 @@ function runCard(run) {
           h("span", { class: "tag" }, TRIGGERS[run.trigger] ? TRIGGERS[run.trigger][1] : "scheduled"),
           run.dry_run ? h("span", { class: "tag warn" }, icon("eye"), "dry run") : null,
           outcome(run),
-          run.skipped ? h("span", { class: "dim" }, nf.format(run.skipped) + " skipped") : null)),
+          run.skipped ? h("span", { class: "dim" }, nf.format(run.skipped) + " skipped") : null,
+          run.aside ? h("span", { class: "dim" }, plural(run.aside, "look-alike", "look-alikes") + " set aside") : null)),
       errorCount ? errorBox(key, errs, errorCount, run.errors_cut) : null,
       run.changes.length ? changeList(run) : run.changed ? note(plural(run.changed, "change", "changes") + ", none kept in the journal.") : errorCount ? null : note("Nothing to change.")),
   };
@@ -1514,10 +1600,11 @@ function keep(text) {
 
 function poolResult(r) {
   const n = Number(r.posters) || 0;
-  if (r.was == null) return "Pool refreshed: " + plural(n, "poster", "posters") + ".";
-  if (!r.was) return "Pool built: " + plural(n, "poster", "posters") + ".";
-  if (r.was === n) return "Pool refreshed: still " + plural(n, "poster", "posters") + ".";
-  return "Pool refreshed: " + plural(n, "poster", "posters") + ", was " + nf.format(r.was) + ".";
+  const aside = r.aside ? " " + plural(r.aside, "look-alike", "look-alikes") + " set aside." : "";
+  if (r.was == null) return "Pool refreshed: " + plural(n, "poster", "posters") + "." + aside;
+  if (!r.was) return "Pool built: " + plural(n, "poster", "posters") + "." + aside;
+  if (r.was === n) return "Pool refreshed: still " + plural(n, "poster", "posters") + "." + aside;
+  return "Pool refreshed: " + plural(n, "poster", "posters") + ", was " + nf.format(r.was) + "." + aside;
 }
 
 function askOne(opener, t, name) {
@@ -1657,7 +1744,8 @@ function resultSheet() {
     v.kind === "bad" ? null : h("dl", { class: "stat" },
       box(r.pools, r.pools === 1 ? "pool rebuilt" : "pools rebuilt"),
       box(r.posters, "posters to choose from"),
-      box(r.errors, r.errors === 1 ? "error" : "errors", r.errors > 0)),
+      r.aside != null ? box(r.aside, r.aside === 1 ? "look-alike set aside" : "look-alikes set aside") : null,
+      r.aside == null || r.errors ? box(r.errors, r.errors === 1 ? "error" : "errors", r.errors > 0) : null),
     h("div", { class: "acts" }, h("button", { type: "button", class: "go", "data-first": "", on: { click: closeSheet } }, "Done")),
   ]);
 }
@@ -1684,7 +1772,7 @@ async function pollPools() {
   if (s.running) pools.timer = setTimeout(pollPools, document.visibilityState === "visible" ? 1500 : 6000);
   if (was && !s.running) {
     pools.done = Boolean(s.result);
-    say(s.result ? verdict(s.result).title + ": " + plural(s.result.pools, "pool", "pools") + " rebuilt, " + plural(s.result.errors, "error", "errors") + "." : "The pool refresh stopped.");
+    say(s.result ? verdict(s.result).title + ": " + plural(s.result.pools, "pool", "pools") + " rebuilt, " + (s.result.aside ? plural(s.result.aside, "look-alike", "look-alikes") + " set aside, " : "") + plural(s.result.errors, "error", "errors") + "." : "The pool refresh stopped.");
     if (sheet.mode === "progress") resultSheet();
     render(false);
   } else if (first || was !== s.running) {
