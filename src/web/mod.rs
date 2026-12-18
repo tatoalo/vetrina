@@ -32,7 +32,7 @@ use tracing::{debug, info};
 
 use crate::app::App;
 use crate::config::HttpConfig;
-use crate::http::{Http, tls_config};
+use crate::http::Http;
 use crate::jellyfin::Settings;
 use crate::model::ItemId;
 use crate::posters::store::fnv;
@@ -168,15 +168,7 @@ impl Web {
             retries: 0,
         })?);
         let work = app.redacting(Http::new(&config.http)?);
-        let remote = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls_config()?)
-            .user_agent(format!("vetrina/{}", crate::VERSION))
-            .timeout(Duration::from_secs(UPSTREAM_TIMEOUT_SECS))
-            .connect_timeout(Duration::from_secs(UPSTREAM_CONNECT_SECS))
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(4)
-            .build()?;
+        let remote = crate::remote::client()?;
         let jobs = app
             .jobs()
             .iter()
