@@ -35,6 +35,8 @@ pub(super) fn settings(web: &Web) -> Result<Value, Fault> {
         "model": c.model,
         "image_model": c.image_model,
         "host": c.base_url.as_ref().and_then(|base|reqwest::Url::parse(base.as_str()).ok())
+            .and_then(|url|url.host_str().map(str::to_string)),
+        "image_host": c.image_base_url.as_ref().and_then(|base|reqwest::Url::parse(base.as_str()).ok())
             .and_then(|url|url.host_str().map(str::to_string))
     }))
 }

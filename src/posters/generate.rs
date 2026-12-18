@@ -96,7 +96,15 @@ async fn render(ctx: &Context, client: &reqwest::Client, subject: Value) -> anyh
     if let Some(temperature) = cfg.temperature {
         brief_request["temperature"] = json!(temperature);
     }
-    let answer = ask(ctx, client, "/chat/completions", brief_request, 64 * 1024).await?;
+    let answer = ask(
+        ctx,
+        client,
+        "/chat/completions",
+        brief_request,
+        64 * 1024,
+        false,
+    )
+    .await?;
     let brief = answer["choices"][0]["message"]["content"]
         .as_str()
         .map(str::trim)
@@ -116,7 +124,7 @@ async fn render(ctx: &Context, client: &reqwest::Client, subject: Value) -> anyh
             "/images/generations"
         }
     };
-    let answer = ask(ctx, client, path, body, 23 << 20).await?;
+    let answer = ask(ctx, client, path, body, 23 << 20, true).await?;
     let model = model.clone();
     let rendered = tokio::task::spawn_blocking(move || {
         let bytes = STANDARD
@@ -141,16 +149,25 @@ async fn ask(
     path: &str,
     body: Value,
     limit: usize,
+    image: bool,
 ) -> anyhow::Result<Value> {
     ensure!(!ctx.cancelled(), "cancelled");
     let cfg = &ctx.config().curator;
-    let base = cfg.base_url.as_ref().ok_or_else(invalid)?;
-    let mut request = client
-        .post(base.join(path))
-        .headers(cfg.headers.map().clone())
-        .timeout(Duration::from_secs(cfg.timeout_secs))
-        .json(&body);
-    if let Some(secret) = ctx.secrets().llm_api_key() {
+    let separate = cfg.image_base_url.as_ref().filter(|_| image);
+    let base = separate.or(cfg.base_url.as_ref()).ok_or_else(invalid)?;
+    let timeout = cfg
+        .image_timeout_secs
+        .filter(|_| image)
+        .unwrap_or(cfg.timeout_secs);
+    let mut request = client.post(base.join(path));
+    let secret = if separate.is_some() {
+        ctx.secrets().image_api_key()
+    } else {
+        request = request.headers(cfg.headers.map().clone());
+        ctx.secrets().llm_api_key()
+    };
+    request = request.timeout(Duration::from_secs(timeout)).json(&body);
+    if let Some(secret) = secret {
         request = request.bearer_auth(secret.expose());
     }
     let mut response = request

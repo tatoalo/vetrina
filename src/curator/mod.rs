@@ -29,6 +29,8 @@ pub struct Config {
     pub model: Option<String>,
     pub image_model: Option<String>,
     pub image_api: ImageApi,
+    pub image_base_url: Option<BaseUrl>,
+    pub image_timeout_secs: Option<u64>,
     pub timeout_secs: u64,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
@@ -121,6 +123,8 @@ impl Default for Config {
             model: None,
             image_model: None,
             image_api: ImageApi::default(),
+            image_base_url: None,
+            image_timeout_secs: None,
             timeout_secs: 120,
             max_tokens: None,
             temperature: None,
@@ -148,6 +152,9 @@ impl<'de> Deserialize<'de> for Config {
 impl Config {
     fn validate(&self) -> Result<(), String> {
         within("timeout_secs", self.timeout_secs, 1, 3600)?;
+        if let Some(secs) = self.image_timeout_secs {
+            within("image_timeout_secs", secs, 1, 3600)?;
+        }
         if let Some(tokens) = self.max_tokens {
             within("max_tokens", tokens, 16, 1_000_000)?;
         }

@@ -1168,6 +1168,83 @@ async fn failed_generation_reserves_the_attempt_before_model_calls_and_obeys_the
 }
 
 #[tokio::test]
+async fn a_separate_image_endpoint_gets_only_the_image_request_without_chat_credentials() {
+    use super::{generate, generated, store::fnv};
+    use crate::config::BaseUrl;
+    use crate::secret::Secret;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let dir = TempDir::new();
+    let jellyfin = MockServer::start(fake_jellyfin()).await;
+    let chat = MockServer::start(|_| {
+        Reply::json(json!({"choices":[{"message":{"content":"A lighthouse in winter"}}]}))
+    })
+    .await;
+    let jpeg = crate::picture::Picture::blank(400, 600)
+        .encode_jpeg(90)
+        .expect("jpeg");
+    let reply = json!({"data":[{"b64_json":STANDARD.encode(jpeg)}]});
+    let image = MockServer::start(move |_| Reply::json(reply.clone())).await;
+    let mut ctx = context(
+        &jellyfin,
+        &dir,
+        client(&jellyfin, &dir, Mode::Live).await,
+        false,
+    );
+    ctx.secrets = Arc::new(Secrets::new(None, Some(Secret::new("chat-key"))));
+    let base = BaseUrl::parse(chat.url()).expect("url");
+    let cfg = Arc::get_mut(&mut ctx.config).expect("config");
+    cfg.web.enabled = true;
+    cfg.web.actions = true;
+    cfg.posters.enabled = true;
+    cfg.curator.enabled = true;
+    cfg.curator.model = Some("text".into());
+    cfg.curator.image_model = Some("poster".into());
+    cfg.curator.image_api = crate::curator::ImageApi::Openai;
+    cfg.curator.base_url = Some(base.clone());
+    cfg.curator.headers = crate::curator::Headers::try_from(std::collections::BTreeMap::from([(
+        "x-session".to_owned(),
+        "vetrina".to_owned(),
+    )]))
+    .expect("headers");
+    let identity = serde_json::to_vec(&(base.as_str(), "text", "poster", "Openai")).expect("json");
+    let shared = generated::setting(cfg).expect("setting");
+    assert_eq!(shared, format!("{:016x}", fnv(&identity)));
+    cfg.curator.image_base_url = Some(BaseUrl::parse(image.url()).expect("url"));
+    let consent = generated::setting(cfg).expect("setting");
+    assert_ne!(consent, shared);
+    ctx.state()
+        .save(generated::OPT_IN, &consent)
+        .expect("opt in");
+    let item = ctx
+        .jellyfin()
+        .library_item(ItemId::parse(MOVIE_A).expect("id"))
+        .await
+        .expect("lookup")
+        .expect("title");
+    let mut art = generated::Artwork::default();
+    assert!(
+        generate::create(&ctx, &Title::new(item, "skip"), &mut art)
+            .await
+            .expect("created")
+    );
+    let (chats, images) = (chat.requests(), image.requests());
+    assert_eq!((chats.len(), images.len()), (1, 1));
+    assert_eq!(chats[0].path, "/chat/completions");
+    assert_eq!(chats[0].header("authorization"), Some("Bearer chat-key"));
+    assert_eq!(chats[0].header("x-session"), Some("vetrina"));
+    assert_eq!(images[0].path, "/images/generations");
+    assert_eq!(images[0].header("authorization"), None);
+    assert!(
+        ctx.config()
+            .curator
+            .headers
+            .map()
+            .keys()
+            .all(|name| images[0].header(name.as_str()).is_none())
+    );
+}
+
+#[tokio::test]
 async fn broken_generated_posters_fall_back_without_uploading_or_replacing_the_original() {
     use super::generated;
     for damaged in [false, true] {

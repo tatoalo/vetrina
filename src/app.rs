@@ -152,6 +152,7 @@ fn with_known_secrets(http: Http, jellyfin_api_key: &Secret, secrets: &Secrets) 
             Some(jellyfin_api_key),
             secrets.mdblist_api_key().ok(),
             secrets.llm_api_key(),
+            secrets.image_api_key(),
         ]
         .into_iter()
         .flatten(),

@@ -72,6 +72,8 @@ model = "google/gemini-2.5-flash"
 # poster run. Each poster joins the pool automatically and can incur chat and image charges.
 # image_model = "your-image-model-id"
 # image_api = "openrouter"  # or "openai" for /images/generations
+# image_base_url = "http://images:8000/v1"  # separate image endpoint, sent only VETRINA_IMAGE_API_KEY
+# image_timeout_secs = 1800  # image request time limit, defaults to timeout_secs
 timeout_secs = 120
 max_requests = 20
 classify_batch_size = 25

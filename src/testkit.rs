@@ -32,10 +32,18 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub query: String,
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
 impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
     pub fn param(&self, key: &str) -> Option<String> {
         reqwest::Url::parse(&format!("http://mock/?{}", self.query))
             .ok()?
@@ -129,10 +137,14 @@ async fn serve(mut stream: TcpStream, handler: &Handler, log: &Mutex<Vec<Request
     let mut start = lines.next()?.split(' ');
     let method = start.next()?.to_owned();
     let target = start.next()?.to_owned();
-    let length: usize = lines
+    let headers: Vec<(String, String)> = lines
         .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.to_owned(), value.trim().to_owned()))
+        .collect();
+    let length: usize = headers
+        .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse().ok())
+        .and_then(|(_, value)| value.parse().ok())
         .unwrap_or(0);
     let mut body_len = buffer.len() - head_end;
     while body_len < length {
@@ -148,6 +160,7 @@ async fn serve(mut stream: TcpStream, handler: &Handler, log: &Mutex<Vec<Request
         method,
         path: path.to_owned(),
         query: query.to_owned(),
+        headers,
         body: buffer[head_end..].to_vec(),
     };
     let reply = handler(&request);

@@ -2116,7 +2116,9 @@ function generationSection(v) {
     return h("div", { class: "auto-print" }, h("div", { id: "generation-info" },
       h("strong", null, config.budget_low ? "Generation paused. Set curator.max_requests to at least 2." : "Create up to one poster per scheduled run."),
       h("p", { class: "sub" }, "For a due movie or series, ", config.model, " uses its title, year, genres and synopsis to direct ", config.image_model, "."),
-      h("p", { class: "sub" }, "Posters join rotation automatically. Each one uses a chat request and an image request to ", config.host, ", which may incur charges."), error), toggle);
+      h("p", { class: "sub" }, "Posters join rotation automatically. Each one uses ", config.image_host
+        ? ["a chat request to ", config.host, " and an image request to ", config.image_host]
+        : ["a chat request and an image request to ", config.host], ", which may incur charges."), error), toggle);
   });
 }
 
