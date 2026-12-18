@@ -11,7 +11,7 @@ use crate::curator::shelves;
 use crate::http::Http;
 use crate::jellyfin::{Client, ItemField, ItemSummary, Mode, Settings};
 use crate::journal::{JOURNAL_FILE, Journal};
-use crate::model::{CollectionId, ItemId, ItemKind, SeasonKey};
+use crate::model::{CollectionId, ImageType, ItemId, ItemKind, SeasonKey};
 use crate::posters::Title;
 use crate::posters::pool::Pool;
 use crate::posters::store::{ORIGINALS_DIR, POOLS_FILE, Pools, ROTATION_FILE, Rotation, fnv};
@@ -93,21 +93,30 @@ impl Snapshot {
                 },
             );
         }
-        let set = rotation
-            .iter()
-            .flat_map(|rotation| rotation.items.values())
-            .filter_map(|entry| entry.url.as_ref());
         let swapped = journal
             .iter()
             .flat_map(|journal| &journal.runs)
             .flat_map(|run| &run.changes)
             .filter_map(|change| change.swap.as_ref())
-            .flat_map(|swap| swap.from.iter().chain([&swap.to]));
-        for url in set.chain(swapped) {
-            remote.entry(key(url)).or_insert_with(|| Remote {
+            .flat_map(|swap| {
+                [
+                    (swap.from.as_ref(), swap.from_thumb.as_ref()),
+                    (Some(&swap.to), swap.to_thumb.as_ref()),
+                ]
+            })
+            .filter_map(|(url, thumbnail)| Some((url?, thumbnail)));
+        let set = rotation
+            .iter()
+            .flat_map(|rotation| rotation.items.values())
+            .filter_map(|entry| Some((entry.url.as_ref()?, None)));
+        for (url, thumbnail) in swapped.chain(set) {
+            let known = remote.entry(key(url)).or_insert_with(|| Remote {
                 url: url.clone(),
                 thumbnail: None,
             });
+            if known.thumbnail.is_none() {
+                known.thumbnail = thumbnail.cloned();
+            }
         }
         Self {
             stamp,
@@ -236,12 +245,18 @@ pub(super) struct About {
     pub(super) kind: ItemKind,
 }
 
+pub(super) struct Face {
+    pub(super) overview: Option<String>,
+    pub(super) tag: Option<String>,
+}
+
 pub(super) struct Catalogue {
     pub(super) client: Client,
     pub(super) titles: Vec<Title>,
     pub(super) about: Vec<About>,
     index: HashMap<ItemId, usize>,
     members: HashMap<CollectionId, Result<Vec<ItemSummary>, String>>,
+    faces: HashMap<CollectionId, Face>,
 }
 
 impl Catalogue {
@@ -274,13 +289,28 @@ impl Catalogue {
             }
         }
         drop(scan);
-        let mut members = HashMap::new();
+        let (mut members, mut faces) = (HashMap::new(), HashMap::new());
         for &id in collections {
             let listed = client
                 .collection_members(id)
                 .await
                 .map_err(|error| describe(&error));
             members.insert(id, listed);
+            match client.item(id.item_id()).await {
+                Ok(Some(item)) => {
+                    faces.insert(
+                        id,
+                        Face {
+                            overview: item.overview.filter(|text| !text.trim().is_empty()),
+                            tag: item.image_tags.get(&ImageType::Primary).cloned(),
+                        },
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    debug!(error = %describe(&error), "the dashboard cannot read a collection")
+                }
+            }
         }
         Ok(Self {
             client,
@@ -288,6 +318,7 @@ impl Catalogue {
             about,
             index,
             members,
+            faces,
         })
     }
 
@@ -298,6 +329,10 @@ impl Catalogue {
 
     pub(super) fn contains(&self, id: ItemId) -> bool {
         self.index.contains_key(&id)
+    }
+
+    pub(super) fn face(&self, id: CollectionId) -> Option<&Face> {
+        self.faces.get(&id)
     }
 
     pub(super) fn members(&self, id: CollectionId) -> Option<&[ItemSummary]> {

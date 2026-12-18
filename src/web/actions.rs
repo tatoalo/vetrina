@@ -1,0 +1,273 @@
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use http_body_util::{BodyExt, Limited};
+use hyper::header::{HOST, HeaderMap, ORIGIN};
+use hyper::{Request, Response, StatusCode};
+use jiff::Timestamp;
+use serde_json::{Value, json};
+use tracing::info;
+
+use super::api::stamp;
+use super::{Body, Fault, Web, item_id, json as respond};
+use crate::config::Config;
+use crate::http::Http;
+use crate::jellyfin::{self, Client, Mode, Settings};
+use crate::journal::{self, Run, Trigger};
+use crate::model::ItemId;
+use crate::posters::{self, POOLS_JOB, Refreshed};
+use crate::report::{Report, describe};
+use crate::state::{Lock, StateError, StateLock, StateStore};
+
+const MAX_BODY: usize = 1024;
+
+#[derive(Debug, Default)]
+pub(super) struct Progress {
+    running: bool,
+    done: usize,
+    total: usize,
+    current: Option<String>,
+    started: Option<Timestamp>,
+    finished: Option<Timestamp>,
+    result: Option<Refreshed>,
+}
+
+pub(super) type Shared = Arc<Mutex<Progress>>;
+
+fn held(shared: &Shared) -> MutexGuard<'_, Progress> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(super) fn progress(web: &Web) -> Value {
+    let progress = held(&web.pools);
+    let tz = web.config.timezone.tz();
+    json!({
+        "running": progress.running,
+        "done": progress.done,
+        "total": progress.total,
+        "current": progress.current,
+        "started": progress.started.map(|at| stamp(at, tz)),
+        "finished": progress.finished.map(|at| stamp(at, tz)),
+        "result": progress.result.map(|result| json!({
+            "pools": result.pools,
+            "posters": result.posters,
+            "errors": result.errors,
+        })),
+    })
+}
+
+pub(super) async fn act<B>(web: &Web, request: Request<B>) -> Result<Response<Body>, Fault>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let segments: Vec<&str> = request.uri().path().split('/').skip(1).collect();
+    let target = match segments.as_slice() {
+        ["api", "pools"] => None,
+        ["api", "titles", id, "pool"] => Some(item_id(id)?),
+        _ => return Err(Fault::Method),
+    };
+    guard(request.headers())?;
+    Limited::new(request.into_body(), MAX_BODY)
+        .collect()
+        .await
+        .map_err(|_| Fault::Forbidden("an action takes no body larger than 1 KiB"))?;
+    match target {
+        Some(id) => refresh_title(web, id).await,
+        None => start(web),
+    }
+}
+
+fn guard(headers: &HeaderMap) -> Result<(), Fault> {
+    if headers
+        .get("x-vetrina-action")
+        .is_none_or(|value| value != "1")
+    {
+        return Err(Fault::Forbidden(
+            "an action needs the header X-Vetrina-Action: 1",
+        ));
+    }
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|value| value != "same-origin")
+    {
+        return Err(Fault::Forbidden(
+            "actions are taken only from the dashboard's own pages",
+        ));
+    }
+    if let Some(origin) = headers.get(ORIGIN) {
+        let host = headers.get(HOST).and_then(|value| value.to_str().ok());
+        let matching = origin
+            .to_str()
+            .ok()
+            .zip(host)
+            .is_some_and(|(origin, host)| same_origin(origin, host));
+        if !matching {
+            return Err(Fault::Forbidden(
+                "actions are taken only from the dashboard's own address",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn same_origin(origin: &str, host: &str) -> bool {
+    if host.is_empty() || host.contains(['/', '\\', '@', '?', '#']) {
+        return false;
+    }
+    let Ok(origin) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    reqwest::Url::parse(&format!("{}://{host}", origin.scheme()))
+        .is_ok_and(|host| host.origin() == origin.origin())
+}
+
+fn hold(state: &StateStore) -> Result<StateLock, Fault> {
+    match state.try_lock(Lock::Jobs) {
+        Ok(lock) => {
+            lock.claim(POOLS_JOB);
+            Ok(lock)
+        }
+        Err(StateError::Locked { .. }) => Err(Fault::Busy(state.holder(Lock::Jobs))),
+        Err(error) => Err(Fault::State(format!(
+            "cannot take the job lock: {}",
+            describe(&error)
+        ))),
+    }
+}
+
+async fn connect(
+    http: &Http,
+    settings: &Settings,
+    state: &StateStore,
+) -> Result<Client, jellyfin::Error> {
+    Client::connect(http.clone(), settings.clone(), Mode::DryRun, state).await
+}
+
+fn record(
+    state: &StateStore,
+    http: &Http,
+    report: &mut Report,
+    started: Timestamp,
+    clock: Instant,
+) {
+    report.duration = clock.elapsed();
+    info!("{}", report.summary());
+    journal::record(
+        state,
+        Run::new(report, started, Trigger::Dashboard, |text| {
+            http.redact_text(text)
+        }),
+    );
+}
+
+async fn refresh_title(web: &Web, id: ItemId) -> Result<Response<Body>, Fault> {
+    let _lock = hold(&web.state)?;
+    let (started, clock) = (Timestamp::now(), Instant::now());
+    let mut report = Report::new(POOLS_JOB, web.dry_run);
+    let outcome = match connect(&web.http, &web.settings, &web.state).await {
+        Ok(client) => {
+            posters::refresh_title(
+                &client,
+                &web.state,
+                &web.config.posters,
+                !web.dry_run,
+                id,
+                &mut report,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    let answer = match outcome {
+        Ok(None) => return Err(Fault::NotFound),
+        Ok(Some((was, posters))) => Ok(respond(json!({ "posters": posters, "was": was }))),
+        Err(error) => {
+            let text = format!("cannot refresh the poster pool: {}", describe(&error));
+            report.error(&text);
+            Err(match error {
+                jellyfin::Error::State(_) => Fault::State(text),
+                _ => Fault::Upstream(text),
+            })
+        }
+    };
+    record(&web.state, &web.http, &mut report, started, clock);
+    answer
+}
+
+struct Everything {
+    config: Arc<Config>,
+    state: StateStore,
+    settings: Settings,
+    http: Http,
+    work: Http,
+    dry_run: bool,
+    progress: Shared,
+}
+
+fn start(web: &Web) -> Result<Response<Body>, Fault> {
+    let lock = hold(&web.state)?;
+    *held(&web.pools) = Progress {
+        running: true,
+        started: Some(Timestamp::now()),
+        ..Progress::default()
+    };
+    let everything = Everything {
+        config: Arc::clone(&web.config),
+        state: web.state.clone(),
+        settings: web.settings.clone(),
+        http: web.http.clone(),
+        work: web.work.clone(),
+        dry_run: web.dry_run,
+        progress: Arc::clone(&web.pools),
+    };
+    tokio::spawn(everything.refresh(lock));
+    let mut response = respond(json!({ "started": true }));
+    *response.status_mut() = StatusCode::ACCEPTED;
+    Ok(response)
+}
+
+impl Everything {
+    async fn refresh(self, lock: StateLock) {
+        let (started, clock) = (Timestamp::now(), Instant::now());
+        info!("the dashboard started a refresh of every poster pool");
+        let mut report = Report::new(POOLS_JOB, self.dry_run);
+        let outcome = match connect(&self.work, &self.settings, &self.state).await {
+            Ok(client) => {
+                posters::refresh_all(
+                    &client,
+                    &self.state,
+                    &self.config.posters,
+                    !self.dry_run,
+                    &mut report,
+                    |done, total, current| {
+                        let mut progress = held(&self.progress);
+                        progress.done = done;
+                        progress.total = total;
+                        progress.current = current.map(str::to_owned);
+                    },
+                    || false,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        let result = outcome.unwrap_or_else(|error| {
+            report.error(format_args!(
+                "cannot refresh the poster pools: {}",
+                describe(&error)
+            ));
+            Refreshed {
+                errors: report.errors.len(),
+                ..Refreshed::default()
+            }
+        });
+        record(&self.state, &self.http, &mut report, started, clock);
+        drop(lock);
+        let mut progress = held(&self.progress);
+        progress.running = false;
+        progress.current = None;
+        progress.finished = Some(Timestamp::now());
+        progress.result = Some(result);
+    }
+}

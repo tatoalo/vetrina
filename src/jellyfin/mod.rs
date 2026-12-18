@@ -130,6 +130,7 @@ impl Query {
 pub struct Client {
     inner: Arc<Inner>,
     scope: Option<Arc<str>>,
+    reading: bool,
 }
 
 struct Inner {
@@ -246,6 +247,7 @@ impl Client {
                 touched: Mutex::new(HashMap::new()),
             }),
             scope: None,
+            reading: false,
         };
         if !client.is_dry_run() && client.inner.owned.has_pending() {
             let reconciled = match client.boxsets().await {
@@ -264,8 +266,15 @@ impl Client {
 
     pub(crate) fn scoped(&self, scope: &str) -> Self {
         Self {
-            inner: Arc::clone(&self.inner),
             scope: Some(Arc::from(scope)),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn reading(&self) -> Self {
+        Self {
+            reading: true,
+            ..self.clone()
         }
     }
 
@@ -274,7 +283,7 @@ impl Client {
     }
 
     pub fn is_dry_run(&self) -> bool {
-        self.inner.mode == Mode::DryRun
+        self.reading || self.inner.mode == Mode::DryRun
     }
 
     pub fn server(&self) -> &SystemInfo {

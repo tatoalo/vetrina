@@ -123,7 +123,10 @@ async fn run_job(app: &App, job: &Job, dry_run: bool, shutdown: &mut Shutdown) -
     let _lock = loop {
         tokio::select! {
             lock = &mut locking => match lock {
-                Ok(lock) => break lock,
+                Ok(lock) => {
+                    lock.claim(name);
+                    break lock;
+                }
                 Err(error) => {
                     warn!(job = name, %error, "cannot take the job lock; skipping this run");
                     return true;

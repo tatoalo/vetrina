@@ -1,3 +1,4 @@
+mod actions;
 mod api;
 mod data;
 mod images;
@@ -58,6 +59,7 @@ type Body = Full<Bytes>;
 pub struct Config {
     pub enabled: bool,
     pub listen: SocketAddr,
+    pub actions: bool,
 }
 
 impl Default for Config {
@@ -65,6 +67,7 @@ impl Default for Config {
         Self {
             enabled: false,
             listen: SocketAddr::from(([0, 0, 0, 0], 8080)),
+            actions: false,
         }
     }
 }
@@ -113,7 +116,7 @@ async fn serve(listener: TcpListener, web: Arc<Web>) {
             let _permit = permit;
             let service = service_fn(move |request: Request<hyper::body::Incoming>| {
                 let web = Arc::clone(&web);
-                async move { Ok::<_, Infallible>(web.handle(&request).await) }
+                async move { Ok::<_, Infallible>(web.handle(request).await) }
             });
             let mut builder = http1::Builder::new();
             builder
@@ -146,9 +149,12 @@ pub(crate) struct Web {
     state: StateStore,
     settings: Settings,
     http: Http,
+    work: Http,
     remote: reqwest::Client,
     jobs: Vec<JobInfo>,
     dry_run: bool,
+    actions: bool,
+    pools: actions::Shared,
     snapshot: Mutex<Option<Arc<Snapshot>>>,
     live: Mutex<Option<Arc<Live>>>,
 }
@@ -161,6 +167,7 @@ impl Web {
             connect_timeout_secs: config.http.connect_timeout_secs.min(UPSTREAM_CONNECT_SECS),
             retries: 0,
         })?);
+        let work = app.redacting(Http::new(&config.http)?);
         let remote = reqwest::Client::builder()
             .tls_backend_preconfigured(tls_config()?)
             .user_agent(format!("vetrina/{}", crate::VERSION))
@@ -182,30 +189,35 @@ impl Web {
             .collect();
         Ok(Self {
             dry_run: dry_run || config.dry_run,
+            actions: config.web.actions,
             config,
             state: app.state().clone(),
             settings: app.settings(),
             http,
+            work,
             remote,
             jobs,
+            pools: actions::Shared::default(),
             snapshot: Mutex::new(None),
             live: Mutex::new(None),
         })
     }
 
-    pub(crate) async fn handle<B>(&self, request: &Request<B>) -> Response<Body> {
-        let mut response = if matches!(*request.method(), Method::GET | Method::HEAD) {
-            let uri = request.uri();
-            self.route(uri.path(), uri.query().unwrap_or(""), request.headers())
-                .await
-                .unwrap_or_else(|fault| fault.into_response(&self.http))
-        } else {
-            let mut refused = Fault::Method.into_response(&self.http);
-            refused
-                .headers_mut()
-                .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
-            refused
+    pub(crate) async fn handle<B>(&self, request: Request<B>) -> Response<Body>
+    where
+        B: hyper::body::Body,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let outcome = match *request.method() {
+            Method::GET | Method::HEAD => {
+                let uri = request.uri();
+                self.route(uri.path(), uri.query().unwrap_or(""), request.headers())
+                    .await
+            }
+            Method::POST if self.actions => actions::act(self, request).await,
+            _ => Err(Fault::Method),
         };
+        let mut response = outcome.unwrap_or_else(|fault| fault.into_response(&self.http));
         let headers = response.headers_mut();
         headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
         headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -230,6 +242,7 @@ impl Web {
             ["api", "activity"] => api::activity(self, query).await.map(json),
             ["api", "titles"] => api::titles(self).await.map(json),
             ["api", "titles", id] => api::title(self, item_id(id)?).await.map(json),
+            ["api", "pools"] => Ok(json(actions::progress(self))),
             ["img", "poster", id] => images::poster(self, item_id(id)?, query).await,
             ["img", "original", id] => images::original(self, item_id(id)?).await,
             ["img", "remote", key] => images::remote(self, key, query).await,
@@ -285,6 +298,8 @@ enum Fault {
     State(String),
     Unavailable(String),
     Upstream(String),
+    Forbidden(&'static str),
+    Busy(Option<String>),
 }
 
 impl Fault {
@@ -293,6 +308,7 @@ impl Fault {
     }
 
     fn into_response(self, http: &Http) -> Response<Body> {
+        let mut busy = None;
         let (status, message) = match self {
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".to_owned()),
             Self::Method => (
@@ -303,9 +319,27 @@ impl Fault {
             Self::State(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
             Self::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             Self::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
+            Self::Forbidden(message) => (StatusCode::FORBIDDEN, message.to_owned()),
+            Self::Busy(holder) => {
+                let message = match &holder {
+                    Some(job) => format!("{job} is running; try again when it finishes"),
+                    None => "another vetrina job is running; try again when it finishes".to_owned(),
+                };
+                busy = Some(holder);
+                (StatusCode::CONFLICT, message)
+            }
         };
-        let mut response = json(json!({ "error": http.redact_text(&message) }));
+        let mut body = json!({ "error": http.redact_text(&message) });
+        if let (Some(holder), Some(fields)) = (busy, body.as_object_mut()) {
+            fields.insert("busy".into(), json!(holder));
+        }
+        let mut response = json(body);
         *response.status_mut() = status;
+        if status == StatusCode::METHOD_NOT_ALLOWED {
+            response
+                .headers_mut()
+                .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+        }
         response
     }
 }

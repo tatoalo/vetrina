@@ -81,12 +81,31 @@ pub(super) async fn remote(web: &Web, key: &str, query: &str) -> Result<Response
     let key = u64::from_str_radix(key, 16).map_err(|_| Fault::NotFound)?;
     let snap = web.snapshot().await?;
     let known = snap.remote(key).ok_or(Fault::NotFound)?;
-    let url = match &known.thumbnail {
-        Some(thumbnail) if param(query, "full") != Some("1") => thumbnail,
-        _ => &known.url,
+    let url = if param(query, "full") == Some("1") {
+        known.url.clone()
+    } else {
+        known
+            .thumbnail
+            .clone()
+            .or_else(|| small(&known.url))
+            .unwrap_or_else(|| known.url.clone())
     };
-    let (content_type, bytes) = fetch(&web.remote, url).await?;
+    let (content_type, bytes) = fetch(&web.remote, &url).await?;
     respond(&content_type, bytes, REMOTE_CACHE)
+}
+
+pub(super) fn small(url: &str) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    let path = match parsed.host_str()? {
+        "image.tmdb.org" => format!(
+            "/t/p/w500/{}",
+            parsed.path().strip_prefix("/t/p/original/")?
+        ),
+        "assets.fanart.tv" => format!("/bigpreview/{}", parsed.path().strip_prefix("/fanart/")?),
+        _ => return None,
+    };
+    parsed.set_path(&path);
+    Some(parsed.into())
 }
 
 async fn fetch(client: &reqwest::Client, url: &str) -> Result<(String, Bytes), Fault> {

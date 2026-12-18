@@ -18,6 +18,7 @@ const MAX_TEXT: usize = 500;
 pub enum Trigger {
     Scheduled,
     Manual,
+    Dashboard,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -18,6 +18,10 @@ pub struct Change {
 pub struct Swap {
     pub from: Option<String>,
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_thumb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_thumb: Option<String>,
 }
 
 impl Change {
@@ -45,7 +49,17 @@ impl Change {
         self.swap = Some(Swap {
             from,
             to: to.into(),
+            from_thumb: None,
+            to_thumb: None,
         });
+        self
+    }
+
+    pub fn thumbs(mut self, from: Option<String>, to: Option<String>) -> Self {
+        if let Some(swap) = &mut self.swap {
+            swap.from_thumb = from;
+            swap.to_thumb = to;
+        }
         self
     }
 }
