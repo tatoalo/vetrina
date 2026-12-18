@@ -6,22 +6,34 @@ use hyper::header::{
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 
+use bytes::Bytes;
+
+use super::images::small;
 use super::{Body, CSP, Web};
 use crate::app::App;
 use crate::config::Config;
 use crate::journal::JOURNAL_FILE;
 use crate::posters::store::fnv;
 use crate::secret::{Secret, Secrets};
-use crate::state::StateStore;
+use crate::state::{Lock, StateStore};
 use crate::testkit::{MockServer, Reply, TempDir};
 
+const OFFLINE: &str = "http://127.0.0.1:9";
+const ACTIONS: &str = "[web]\nactions = true\n";
+const FROM_THE_PAGE: [(&str, &str); 4] = [
+    ("x-vetrina-action", "1"),
+    ("sec-fetch-site", "same-origin"),
+    ("host", "dash.example"),
+    ("origin", "https://dash.example"),
+];
+
 fn web(dir: &TempDir) -> Web {
-    web_at(dir, "http://127.0.0.1:9", Secrets::default())
+    web_at(dir, OFFLINE, Secrets::default(), "")
 }
 
-fn web_at(dir: &TempDir, jellyfin: &str, secrets: Secrets) -> Web {
+fn web_at(dir: &TempDir, jellyfin: &str, secrets: Secrets, extra: &str) -> Web {
     let text = format!(
-        "state_dir = {:?}\n[jellyfin]\nurl = {jellyfin:?}\nlibraries = [\"Movies\"]\n",
+        "state_dir = {:?}\n[jellyfin]\nurl = {jellyfin:?}\nlibraries = [\"Movies\"]\n{extra}",
         dir.path()
     );
     let config = Config::from_toml(&text, Path::new("test.toml")).expect("config");
@@ -30,12 +42,16 @@ fn web_at(dir: &TempDir, jellyfin: &str, secrets: Secrets) -> Web {
 }
 
 async fn send(web: &Web, method: Method, uri: &str) -> Response<Body> {
-    let request = Request::builder()
-        .method(method)
-        .uri(uri)
-        .body(())
-        .expect("request");
-    web.handle(&request).await
+    act(web, method, uri, &[]).await
+}
+
+async fn act(web: &Web, method: Method, uri: &str, headers: &[(&str, &str)]) -> Response<Body> {
+    let mut request = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    web.handle(request.body(Body::new(Bytes::new())).expect("request"))
+        .await
 }
 
 async fn body(response: Response<Body>) -> Value {
@@ -138,6 +154,7 @@ async fn error_texts_never_carry_a_secret() {
         &dir,
         jellyfin.url(),
         Secrets::new(None, Some(Secret::new(leaked))),
+        "",
     );
     for uri in [
         "/api/overview",
@@ -179,5 +196,81 @@ async fn activity_filters_count_only_what_they_keep() {
             Some(kept),
             "{query}"
         );
+    }
+}
+
+#[tokio::test]
+async fn actions_need_the_switch_and_the_dashboard_page() {
+    let dir = TempDir::new();
+    let off = web(&dir);
+    let refused = act(&off, Method::POST, "/api/pools", &FROM_THE_PAGE).await;
+    assert_eq!(refused.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let status = body(send(&off, Method::GET, "/api/pools").await).await;
+    assert_eq!(status["running"], json!(false));
+
+    let on = web_at(&dir, OFFLINE, Secrets::default(), ACTIONS);
+    for (method, uri) in [(Method::POST, "/api/overview"), (Method::PUT, "/api/pools")] {
+        let refused = act(&on, method, uri, &FROM_THE_PAGE).await;
+        assert_eq!(refused.status(), StatusCode::METHOD_NOT_ALLOWED, "{uri}");
+    }
+    let with = |name: &str, value: &'static str| -> Vec<(&'static str, &'static str)> {
+        FROM_THE_PAGE
+            .iter()
+            .map(|&(known, sent)| (known, if known == name { value } else { sent }))
+            .collect()
+    };
+    for headers in [
+        FROM_THE_PAGE[1..].to_vec(),
+        with("sec-fetch-site", "cross-site"),
+        with("origin", "https://elsewhere.example"),
+        with("origin", "https://dash.example:8443"),
+        with("origin", "null"),
+    ] {
+        let refused = act(&on, Method::POST, "/api/pools", &headers).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{headers:?}");
+        assert!(body(refused).await["error"].is_string());
+    }
+}
+
+#[tokio::test]
+async fn an_action_names_the_job_that_holds_the_lock() {
+    let dir = TempDir::new();
+    let web = web_at(&dir, OFFLINE, Secrets::default(), ACTIONS);
+    let lock = StateStore::open(dir.path())
+        .expect("state")
+        .try_lock(Lock::Jobs)
+        .expect("lock");
+    lock.claim("posters");
+    for uri in [
+        "/api/pools",
+        "/api/titles/20000000000000000000000000000001/pool",
+    ] {
+        let busy = act(&web, Method::POST, uri, &FROM_THE_PAGE).await;
+        assert_eq!(busy.status(), StatusCode::CONFLICT, "{uri}");
+        assert_eq!(body(busy).await["busy"], json!("posters"));
+    }
+}
+
+#[test]
+fn small_pictures_are_derived_only_for_two_hosts() {
+    assert_eq!(
+        small("https://image.tmdb.org/t/p/original/abc.jpg").as_deref(),
+        Some("https://image.tmdb.org/t/p/w500/abc.jpg")
+    );
+    assert_eq!(
+        small("https://assets.fanart.tv/fanart/movies/603/movieposter/x.jpg").as_deref(),
+        Some("https://assets.fanart.tv/bigpreview/movies/603/movieposter/x.jpg")
+    );
+    for url in [
+        "https://image.tmdb.org/t/p/w780/abc.jpg",
+        "https://image.tmdb.org/original/abc.jpg",
+        "https://images.tmdb.org/t/p/original/abc.jpg",
+        "https://image.tmdb.org.example/t/p/original/abc.jpg",
+        "https://assets.fanart.tv/preview/movies/603/x.jpg",
+        "https://fanart.tv/fanart/movies/603/x.jpg",
+        "https://artworks.thetvdb.com/banners/posters/1.jpg",
+        "not an address",
+    ] {
+        assert_eq!(small(url), None, "{url}");
     }
 }

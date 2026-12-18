@@ -13,10 +13,11 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
-use crate::jellyfin::{self, Image, ItemField, Query};
+use crate::jellyfin::{self, Client, Image, ItemField, Query};
 use crate::job::{Context, JobSpec};
 use crate::model::{ImageType, ItemId, ItemKind, LibraryItem};
 use crate::report::{Change, Report, describe};
+use crate::state::StateStore;
 
 pub use config::Config;
 use plan::{Calendar, Readiness, plan};
@@ -26,11 +27,14 @@ use store::{Content, Entry, Pools, Rotation, Store};
 const LOOKUP_BATCH: usize = 100;
 const MISSING_DAYS: i64 = 30;
 const TRIES: usize = 3;
+const SAVE_EVERY: usize = 25;
+pub(crate) const POOLS_JOB: &str = "posters.pools";
 
 pub fn jobs(config: &Config) -> Vec<JobSpec> {
     vec![
         JobSpec::new("posters", &config.schedule, rotate),
         JobSpec::manual("posters.restore", restore),
+        JobSpec::manual(POOLS_JOB, pools),
     ]
 }
 
@@ -86,7 +90,7 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
             items: BTreeMap::new(),
         };
     }
-    let Some(titles) = scan(ctx, &config.skip_tag).await? else {
+    let Some(titles) = scan(ctx.jellyfin(), &config.skip_tag, || ctx.cancelled()).await? else {
         return Ok(report);
     };
     let now = ctx.now().timestamp();
@@ -217,7 +221,14 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
                 Change::new("rotate", title.label.clone())
                     .item(title.id)
                     .detail(poster.describe())
-                    .swap(current.clone(), poster.url.clone()),
+                    .swap(current.clone(), poster.url.clone())
+                    .thumbs(
+                        current
+                            .as_deref()
+                            .and(shown)
+                            .and_then(|shown| shown.thumbnail.clone()),
+                        poster.thumbnail.clone(),
+                    ),
             );
         }
         if stopped {
@@ -234,15 +245,18 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
     Ok(report)
 }
 
-async fn scan(ctx: &Context, skip_tag: &str) -> Result<Option<Vec<Title>>, jellyfin::Error> {
-    let mut scan = ctx
-        .jellyfin()
+async fn scan(
+    client: &Client,
+    skip_tag: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<Vec<Title>>, jellyfin::Error> {
+    let mut scan = client
         .scan(&[ItemKind::Movie, ItemKind::Series])
         .fields(&[ItemField::Tags, ItemField::Lock]);
     let mut seen = HashSet::new();
     let mut titles = Vec::new();
     while let Some(page) = scan.next_page().await? {
-        if ctx.cancelled() {
+        if cancelled() {
             return Ok(None);
         }
         titles.extend(
@@ -636,5 +650,152 @@ async fn restore(ctx: &Context) -> anyhow::Result<Report> {
             ));
         }
     }
+    Ok(report)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Refreshed {
+    pub(crate) pools: usize,
+    pub(crate) posters: usize,
+    pub(crate) errors: usize,
+}
+
+struct Pooling<'a> {
+    client: Client,
+    store: Store<'a>,
+    rules: Rules<'a>,
+    pools: Pools,
+    now: Timestamp,
+}
+
+impl<'a> Pooling<'a> {
+    fn open(client: &Client, state: &'a StateStore, config: &'a Config, live: bool) -> Self {
+        let store = Store::new(state, live);
+        let rules = rules(config);
+        let fingerprint = rules.fingerprint();
+        let pools = store
+            .pools()
+            .inspect_err(
+                |error| warn!(%error, "the poster pool cache is unreadable; rebuilding it"),
+            )
+            .unwrap_or_default();
+        let pools = if pools.rules == fingerprint {
+            pools
+        } else {
+            Pools {
+                rules: fingerprint,
+                items: BTreeMap::new(),
+            }
+        };
+        Self {
+            client: client.reading(),
+            store,
+            rules,
+            pools,
+            now: Timestamp::now(),
+        }
+    }
+
+    async fn rebuild(
+        &mut self,
+        id: ItemId,
+        label: &str,
+        report: &mut Report,
+    ) -> Result<(usize, usize), jellyfin::Error> {
+        let candidates = self.client.remote_images(id, ImageType::Primary).await?;
+        let pool = Pool::build(candidates, self.rules, self.now);
+        let posters = pool.posters.len();
+        let was = self
+            .pools
+            .items
+            .insert(id, pool)
+            .map_or(0, |pool| pool.posters.len());
+        report.change(
+            Change::new("pool", label)
+                .item(id)
+                .detail(format!("{posters} posters, {was} before")),
+        );
+        Ok((was, posters))
+    }
+}
+
+pub(crate) async fn refresh_title(
+    client: &Client,
+    state: &StateStore,
+    config: &Config,
+    live: bool,
+    id: ItemId,
+    report: &mut Report,
+) -> Result<Option<(usize, usize)>, jellyfin::Error> {
+    let mut pooling = Pooling::open(client, state, config, live);
+    let Some(item) = pooling
+        .client
+        .library_item(id)
+        .await?
+        .filter(|item| matches!(item.kind, ItemKind::Movie | ItemKind::Series))
+    else {
+        return Ok(None);
+    };
+    let counts = pooling.rebuild(id, &item.label(), report).await?;
+    pooling.store.save_pools(&pooling.pools)?;
+    Ok(Some(counts))
+}
+
+pub(crate) async fn refresh_all(
+    client: &Client,
+    state: &StateStore,
+    config: &Config,
+    live: bool,
+    report: &mut Report,
+    mut step: impl FnMut(usize, usize, Option<&str>),
+    cancelled: impl Fn() -> bool,
+) -> Result<Refreshed, jellyfin::Error> {
+    let mut pooling = Pooling::open(client, state, config, live);
+    let Some(titles) = scan(&pooling.client, &config.skip_tag, &cancelled).await? else {
+        return Ok(Refreshed::default());
+    };
+    let mut refreshed = Refreshed::default();
+    for (done, title) in titles.iter().enumerate() {
+        if cancelled() {
+            break;
+        }
+        step(done, titles.len(), Some(&title.label));
+        match pooling.rebuild(title.id, &title.label, report).await {
+            Ok((_, posters)) => {
+                refreshed.pools += 1;
+                refreshed.posters += posters;
+            }
+            Err(error) => report.error(format_args!(
+                "{}: cannot list remote posters: {}",
+                title.label,
+                describe(&error)
+            )),
+        }
+        if (done + 1) % SAVE_EVERY == 0 {
+            pooling.store.save_pools(&pooling.pools)?;
+        }
+    }
+    step(titles.len(), titles.len(), None);
+    if !cancelled() {
+        let scanned: HashSet<ItemId> = titles.iter().map(|title| title.id).collect();
+        pooling.pools.items.retain(|id, _| scanned.contains(id));
+    }
+    pooling.store.save_pools(&pooling.pools)?;
+    refreshed.errors = report.errors.len();
+    Ok(refreshed)
+}
+
+async fn pools(ctx: &Context) -> anyhow::Result<Report> {
+    let mut report = ctx.report();
+    refresh_all(
+        ctx.jellyfin(),
+        ctx.state(),
+        &ctx.config().posters,
+        !ctx.dry_run(),
+        &mut report,
+        |_, _, _| {},
+        || ctx.cancelled(),
+    )
+    .await?;
     Ok(report)
 }

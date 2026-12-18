@@ -1,5 +1,6 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -60,7 +61,19 @@ impl Lock {
 
 #[derive(Debug)]
 pub struct StateLock {
-    _file: File,
+    file: File,
+}
+
+impl StateLock {
+    pub fn claim(&self, holder: &str) {
+        if let Err(error) = self
+            .file
+            .set_len(0)
+            .and_then(|()| self.file.write_all_at(holder.as_bytes(), 0))
+        {
+            warn!(%error, "cannot note who holds the lock");
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -140,7 +153,7 @@ impl StateStore {
     pub fn try_lock(&self, lock: Lock) -> Result<StateLock, StateError> {
         let (path, file) = self.lock_file(lock)?;
         match file.try_lock() {
-            Ok(()) => Ok(StateLock { _file: file }),
+            Ok(()) => Ok(StateLock { file }),
             Err(TryLockError::WouldBlock) => Err(StateError::Locked {
                 path,
                 what: lock.held(),
@@ -151,11 +164,17 @@ impl StateStore {
 
     pub async fn lock(&self, lock: Lock) -> Result<StateLock, StateError> {
         let (path, file) = self.lock_file(lock)?;
-        tokio::task::spawn_blocking(move || file.lock().map(|()| StateLock { _file: file }))
+        tokio::task::spawn_blocking(move || file.lock().map(|()| StateLock { file }))
             .await
             .map_err(io::Error::other)
             .and_then(|locked| locked)
             .map_err(|source| StateError::Io { path, source })
+    }
+
+    pub fn holder(&self, lock: Lock) -> Option<String> {
+        let text = fs::read_to_string(self.dir.join(lock.file())).ok()?;
+        let holder = text.trim();
+        (!holder.is_empty()).then(|| holder.to_owned())
     }
 
     pub fn touch_heartbeat(&self) -> Result<(), StateError> {

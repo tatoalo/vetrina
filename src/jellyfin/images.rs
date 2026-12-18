@@ -145,6 +145,15 @@ impl Client {
         }
         self.ensure_writable(&[id]).await?;
         self.touch(id);
+        self.send_image(id, kind, image).await
+    }
+
+    pub(super) async fn send_image(
+        &self,
+        id: ItemId,
+        kind: ImageType,
+        image: &Image,
+    ) -> Result<(), Error> {
         let upload = Upload {
             content_type: image.content_type.clone(),
             bytes: Bytes::from(base64(&image.bytes)),

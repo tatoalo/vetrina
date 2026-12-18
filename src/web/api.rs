@@ -5,7 +5,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use serde_json::{Value, json};
 
-use super::data::{About, Catalogue, Live, Snapshot, key_text};
+use super::data::{About, Catalogue, Face, Live, Snapshot, key_text};
 use super::{Fault, Web, param};
 use crate::jellyfin::ItemSummary;
 use crate::journal::{Entry as Logged, Journal, Run};
@@ -20,7 +20,6 @@ use crate::seasons::Window;
 const RECENT: usize = 24;
 const FORECAST_DAYS: i64 = 14;
 const MAX_RUNS_AHEAD: usize = 64;
-const PICTURE_WIDTH: u32 = 1000;
 const PAGE: usize = 50;
 const MAX_PAGE: usize = 500;
 const STATES: [&str; 6] = [
@@ -86,6 +85,10 @@ impl View<'_> {
 
     fn members(&self, id: CollectionId) -> Option<&[ItemSummary]> {
         self.catalogue()?.members(id)
+    }
+
+    fn face(&self, id: CollectionId) -> Option<&Face> {
+        self.catalogue()?.face(id)
     }
 
     fn roster(&self, id: CollectionId) -> Option<Value> {
@@ -271,6 +274,7 @@ pub(super) async fn overview(web: &Web) -> Result<Value, Fault> {
         "now": view.at(view.now.timestamp()),
         "timezone": web.config.timezone.name(),
         "dry_run": web.dry_run,
+        "actions": web.actions,
         "jellyfin": view.jellyfin(),
         "heartbeat_secs": crate::state::heartbeat_age(web.state.dir()).ok().map(|age| age.as_secs()),
         "jobs": jobs,
@@ -331,6 +335,8 @@ pub(super) async fn seasons(web: &Web) -> Result<Value, Fault> {
                 json!({
                     "id": recorded.id,
                     "name": recorded.name,
+                    "overview": view.face(recorded.id).and_then(|face| face.overview.as_deref()),
+                    "tag": view.face(recorded.id).and_then(|face| face.tag.as_deref()),
                     "members": view.roster(recorded.id),
                 })
             });
@@ -371,6 +377,8 @@ pub(super) async fn curator(web: &Web) -> Result<Value, Fault> {
                 "id": shelf.id,
                 "name": shelf.name,
                 "created_at": view.at(shelf.created_at),
+                "overview": view.face(shelf.id).and_then(|face| face.overview.as_deref()),
+                "tag": view.face(shelf.id).and_then(|face| face.tag.as_deref()),
                 "members": view.roster(shelf.id),
             })
         })
@@ -696,7 +704,7 @@ fn runs_ahead(schedule: &Schedule, now: &ZonedDateTime) -> Vec<Timestamp> {
     runs
 }
 
-fn stamp(timestamp: Timestamp, tz: &TimeZone) -> String {
+pub(super) fn stamp(timestamp: Timestamp, tz: &TimeZone) -> String {
     timestamp
         .to_zoned_datetime(tz.clone())
         .strftime("%Y-%m-%dT%H:%M:%S%:z")
@@ -759,7 +767,7 @@ fn pooled(poster: &Poster) -> Value {
         "language": poster.language,
         "width": poster.width,
         "height": poster.height,
-        "picture": poster.thumbnail.is_some() || poster.width <= PICTURE_WIDTH,
+        "picture": true,
     })
 }
 
@@ -773,7 +781,7 @@ fn past(url: &str, pool: Option<&Pool>) -> Value {
                     "language": null,
                     "width": null,
                     "height": null,
-                    "picture": false,
+                    "picture": true,
                 })
             },
             pooled,

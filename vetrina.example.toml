@@ -47,6 +47,11 @@ name = "Easter"
 hint = "Easter and spring films: bunnies, egg hunts, Holy Week, Passover"
 window = "easter-14..easter+1"
 tags = ["easter", "easter bunny"]
+overview = "Spring and Easter films for the long weekend."
+
+[covers]
+enabled = true
+schedule = "15 5 * * *"
 
 [curator]
 enabled = false
@@ -72,3 +77,4 @@ shelf_catalogue_limit = 600
 [web]
 enabled = false
 listen = "0.0.0.0:8080"
+actions = false

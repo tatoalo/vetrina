@@ -189,9 +189,10 @@ async fn once(app: &App, name: &str, dry_run: bool) -> anyhow::Result<ExitCode> 
         println!("no jobs are enabled");
         return Ok(ExitCode::SUCCESS);
     }
-    let _lock = app.state().try_lock(Lock::Jobs)?;
+    let lock = app.state().try_lock(Lock::Jobs)?;
     let mut ok = true;
     for job in selected {
+        lock.claim(job.spec.name());
         let started = Timestamp::now();
         let report = app.execute(job, dry_run, &Cancel::default()).await;
         app.record(&report, started, Trigger::Manual);
