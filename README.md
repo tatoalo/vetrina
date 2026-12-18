@@ -8,8 +8,8 @@ vetrina keeps a Jellyfin 12 library looking alive. It runs as a small scheduler 
 
 - Rotating posters: each movie and series gets a pool of alternative posters from Jellyfin's own artwork providers, and a few titles move to their next poster on every run.
 - Seasonal collections: one collection per season, such as Christmas or Easter, that exists only while its dates are on, filled from MDBList lists, tags and named titles.
-- Curated shelves: an optional language model sorts titles into seasons and builds a few themed shelves every week.
-- Collection covers: the collections vetrina creates get a cover image and a description.
+- Curated shelves: an optional language model sorts titles into seasons and builds a few themed shelves every week, each with a one-sentence blurb.
+- Collection covers: every collection vetrina owns gets a 2x2 collage of its members' posters, changed weekly, and a description (the season's `overview` or the shelf's blurb), and is locked so Jellyfin cannot match it to an unrelated collection.
 - Dashboard: a web page with health, recent and upcoming poster changes, seasons, shelves, the run history and a page per title.
 
 ## Quick start
@@ -72,9 +72,10 @@ The config is TOML; an unknown key is an error that names the key and line. `vet
 | `posters.languages` | `["en", ""]` | poster languages, `""` is textless; the first two share the pool three to one |
 | `posters.skip_tag` | `vetrina-skip` | titles with this tag are never changed |
 | `seasons.enabled`, `seasons.schedule` | `false`, `0 5 * * *` | seasonal collections |
-| `[[seasons.season]]` | none | `key`, `name`, `window` (`12-01..01-06` or `easter-14..easter+1`), `lists`, `tags`, `include`, `exclude` |
+| `[[seasons.season]]` | none | `key`, `name`, `overview`, `window` (`12-01..01-06` or `easter-14..easter+1`), `lists`, `tags`, `include`, `exclude` |
 | `curator.enabled`, `curator.base_url`, `curator.model` | `false`, required | the language model curator, on any OpenAI compatible chat completions server |
 | `curator.headers` | empty | extra request headers; they may appear in logs, so keys belong in `VETRINA_LLM_API_KEY` |
+| `covers.enabled`, `covers.schedule` | `true`, `15 5 * * *` | collection covers and descriptions |
 | `web.enabled`, `web.listen` | `false`, `0.0.0.0:8080` | the dashboard |
 | `web.actions` | `false` | let the dashboard refresh poster pools |
 
