@@ -544,7 +544,7 @@ pub(super) async fn title(web: &Web, id: ItemId) -> Result<Value, Fault> {
                 let mut shown = pooled(&aside.poster);
                 if let Some(fields) = shown.as_object_mut() {
                     fields.insert("alike".into(), key_text(&aside.alike).into());
-                    fields.insert("distance".into(), aside.distance.into());
+                    fields.insert("distance".into(), rounded(aside.distance).into());
                 }
                 shown
             })

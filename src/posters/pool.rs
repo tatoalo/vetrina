@@ -12,7 +12,8 @@ const PRIOR_VOTES: f64 = 5.0;
 const MIN_ASPECT_TENTHS: u64 = 13;
 const MAX_ASPECT_TENTHS: u64 = 18;
 const MAIN_SHARE: usize = 3;
-const EXAMINED_PER_PLACE: usize = 3;
+const EXAMINED_PER_PLACE: usize = 5;
+const WIDE_ENOUGH: u32 = 1000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Poster {
@@ -107,6 +108,7 @@ struct Ranked {
 pub struct Ranking {
     pub posters: Vec<Poster>,
     first: Option<String>,
+    languages: Vec<String>,
     size: usize,
 }
 
@@ -135,6 +137,7 @@ impl Ranking {
         Self {
             posters,
             first,
+            languages: rules.languages.to_vec(),
             size: rules.size,
         }
     }
@@ -143,6 +146,7 @@ impl Ranking {
 pub struct Sorting {
     size: usize,
     first: Option<String>,
+    languages: Vec<String>,
     kept: Vec<Poster>,
     aside: Vec<Aside>,
     examined: usize,
@@ -153,6 +157,7 @@ impl Sorting {
         Self {
             size: ranking.size,
             first: ranking.first.clone(),
+            languages: ranking.languages.clone(),
             kept: Vec::with_capacity(ranking.size),
             aside: Vec::new(),
             examined: 0,
@@ -160,53 +165,77 @@ impl Sorting {
     }
 
     pub fn wants(&self, poster: &Poster) -> bool {
-        self.kept.len() < self.size || self.kept.iter().any(|kept| poster.pixels() > kept.pixels())
+        self.kept.len() < self.size
+            || self
+                .kept
+                .iter()
+                .any(|kept| self.preference(poster) > self.preference(kept))
     }
 
     pub fn offer(&mut self, mut poster: Poster, print: Option<Print>) {
         self.examined += 1;
         poster.print = print;
-        let alike: Vec<(usize, f32)> = poster.print.as_ref().map_or_else(Vec::new, |print| {
+        let alike: Vec<usize> = poster.print.as_ref().map_or_else(Vec::new, |print| {
             self.kept
                 .iter()
                 .enumerate()
-                .filter_map(|(at, kept)| Some((at, kept.print.as_ref()?.distance(print))))
-                .filter(|(_, distance)| Print::alike(*distance))
+                .filter(|(_, kept)| {
+                    kept.print
+                        .as_ref()
+                        .is_some_and(|kept| Print::alike(kept.distance(print)))
+                })
+                .map(|(at, _)| at)
                 .collect()
         });
-        let Some(&(at, distance)) = alike.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else {
+        let Some(&slot) = alike.first() else {
             if self.kept.len() < self.size {
                 self.kept.push(poster);
             }
             return;
         };
-        let (kept, aside) = if alike.len() == 1 && poster.pixels() > self.kept[at].pixels() {
-            let replaced = std::mem::replace(&mut self.kept[at], poster);
-            let kept = &self.kept[at];
+        let mut group: Vec<Poster> = alike.iter().rev().map(|&at| self.kept.remove(at)).collect();
+        group.reverse();
+        group.push(poster);
+        let best = (1..group.len()).fold(0, |best, at| {
+            if self.preference(&group[at]) > self.preference(&group[best]) {
+                at
+            } else {
+                best
+            }
+        });
+        let winner = group.remove(best);
+        for loser in group {
             for earlier in self
                 .aside
                 .iter_mut()
-                .filter(|earlier| earlier.alike == replaced.url)
+                .filter(|earlier| earlier.alike == loser.url)
             {
-                earlier.alike.clone_from(&kept.url);
-                if let Some((before, after)) =
-                    earlier.poster.print.as_ref().zip(kept.print.as_ref())
-                {
-                    earlier.distance = rounded(before.distance(after));
-                }
+                earlier.alike.clone_from(&winner.url);
+                earlier.distance = between(&earlier.poster, &winner);
             }
-            (kept, replaced)
-        } else {
-            (&self.kept[at], poster)
-        };
-        self.aside.push(Aside {
-            alike: kept.url.clone(),
-            distance: rounded(distance),
-            poster: aside,
-        });
+            self.aside.push(Aside {
+                alike: winner.url.clone(),
+                distance: between(&loser, &winner),
+                poster: loser,
+            });
+        }
+        self.kept.insert(slot, winner);
     }
 
-    pub fn finish(self, fetched: Timestamp, shown: Option<Shown>) -> Pool {
+    fn preference(&self, poster: &Poster) -> (bool, Reverse<usize>, u64) {
+        let language = self
+            .languages
+            .iter()
+            .position(|language| *language == poster.language)
+            .unwrap_or(usize::MAX);
+        (
+            poster.width >= WIDE_ENOUGH,
+            Reverse(language),
+            poster.pixels(),
+        )
+    }
+
+    pub fn finish(mut self, fetched: Timestamp, shown: Option<Shown>) -> Pool {
         let first = self.first.map(|url| {
             self.aside
                 .iter()
@@ -215,6 +244,9 @@ impl Sorting {
         });
         let jellyfin_pick =
             first.and_then(|url| self.kept.iter().position(|poster| poster.url == url));
+        for aside in &mut self.aside {
+            aside.poster.print = None;
+        }
         Pool {
             fetched,
             jellyfin_pick,
@@ -255,13 +287,25 @@ impl Pool {
     }
 
     pub fn print_of(&self, url: &str) -> Option<&Print> {
+        let url = self
+            .aside
+            .iter()
+            .find(|aside| aside.poster.url == url)
+            .map_or(url, |aside| aside.alike.as_str());
         self.posters
             .iter()
-            .chain(self.aside.iter().map(|aside| &aside.poster))
             .find(|poster| poster.url == url)?
             .print
             .as_ref()
     }
+}
+
+fn between(poster: &Poster, kept: &Poster) -> f32 {
+    poster
+        .print
+        .as_ref()
+        .zip(kept.print.as_ref())
+        .map_or(1.0, |(print, kept)| rounded(print.distance(kept)))
 }
 
 fn rounded(distance: f32) -> f32 {

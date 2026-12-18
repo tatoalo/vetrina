@@ -2,10 +2,8 @@ use std::fmt;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zune_jpeg::JpegDecoder;
-use zune_jpeg::zune_core::bytestream::ZCursor;
-use zune_jpeg::zune_core::colorspace::ColorSpace;
-use zune_jpeg::zune_core::options::DecoderOptions;
+
+use crate::picture::Picture;
 
 const SIDE: usize = 16;
 const CELLS: usize = SIDE * SIDE;
@@ -14,7 +12,6 @@ const TALL: usize = 48;
 const FINE: usize = WIDE * TALL;
 const PACKED: usize = FINE / 4;
 const BYTES: usize = CELLS + PACKED;
-const MAX_SIDE: usize = 4000;
 const FLAT: f32 = 2.0;
 const DEAD: f32 = 2.0;
 const BORDER: usize = 2;
@@ -28,6 +25,7 @@ const ALIGN_BELOW: f32 = 0.5;
 const SCALES: [f32; 5] = [0.9, 0.95, 1.0, 1.05, 1.1];
 const NUDGES: [f32; 5] = [-1.0, -0.5, 0.0, 0.5, 1.0];
 const SHIFTS: [f32; 5] = [-2.0, -1.0, 0.0, 1.0, 2.0];
+const CUT: f32 = 1.7;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Print {
@@ -43,8 +41,8 @@ impl fmt::Debug for Print {
 
 impl Print {
     pub fn of_jpeg(bytes: &[u8]) -> Option<Self> {
-        let (width, height, rgb) = decode(bytes)?;
-        Self::of_rgb(width, height, &rgb)
+        let picture = Picture::decode_jpeg(bytes).ok()?;
+        Self::of_rgb(picture.width(), picture.height(), picture.rgb())
     }
 
     pub fn of_rgb(width: usize, height: usize, rgb: &[u8]) -> Option<Self> {
@@ -100,6 +98,10 @@ impl Print {
     }
 
     pub fn distance(&self, other: &Self) -> f32 {
+        self.measure(other) / CUT
+    }
+
+    fn measure(&self, other: &Self) -> f32 {
         let coarse = self.coarse_distance(other);
         let (mine, theirs) = (self.ternary(), other.ternary());
         let plain = both_ways(&mine, &theirs, |a, b| detail(a, b, &[1.0], &SHIFTS[1..4]));
@@ -306,21 +308,6 @@ fn normalized(luma: &[u8; CELLS]) -> Option<[f32; CELLS]> {
         *slot = (f32::from(*value) - mean) / spread;
     }
     Some(out)
-}
-
-fn decode(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
-    let options = DecoderOptions::default()
-        .set_max_width(MAX_SIDE)
-        .set_max_height(MAX_SIDE)
-        .jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
-    decoder.decode_headers().ok()?;
-    let info = decoder.info()?;
-    if decoder.output_colorspace() != Some(ColorSpace::RGB) {
-        return None;
-    }
-    let rgb = decoder.decode().ok()?;
-    Some((usize::from(info.width), usize::from(info.height), rgb))
 }
 
 impl Serialize for Print {

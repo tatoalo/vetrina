@@ -216,6 +216,41 @@ fn look_alikes_keep_the_largest_poster_and_the_rest_go_aside() {
 }
 
 #[test]
+fn a_wide_poster_wins_its_look_alikes_and_then_the_language_order() {
+    let languages = ["en".to_owned(), "it".to_owned()];
+    let rules = Rules {
+        languages: &languages,
+        min_width: 600,
+        size: 2,
+    };
+    let candidates = vec![
+        candidate("it-a", Some("it"), (2000, 3000), (9.0, 100)),
+        candidate("en-a", Some("en"), (1000, 1500), (1.0, 100)),
+        candidate("narrow-en-b", Some("en"), (800, 1200), (9.0, 100)),
+        candidate("it-b", Some("it"), (1000, 1500), (8.0, 100)),
+    ];
+    let ranking = Ranking::of(candidates, rules);
+    let mut sorting = Sorting::new(&ranking);
+    for poster in ranking.posters {
+        let seed = if poster.url.ends_with('a') { 1 } else { 2 };
+        assert!(sorting.wants(&poster));
+        sorting.offer(poster, Some(art(seed)));
+    }
+    let pool = sorting.finish(Timestamp::UNIX_EPOCH, None);
+    let kept: Vec<&str> = pool.posters.iter().map(|p| p.url.as_str()).collect();
+    assert_eq!(kept, ["it-b", "en-a"]);
+    let aside: Vec<(&str, &str)> = pool
+        .aside
+        .iter()
+        .map(|aside| (aside.poster.url.as_str(), aside.alike.as_str()))
+        .collect();
+    assert_eq!(aside, [("it-a", "en-a"), ("narrow-en-b", "it-b")]);
+    assert!(pool.aside.iter().all(|aside| aside.poster.print.is_none()));
+    assert_eq!(pool.jellyfin_pick, Some(1));
+    assert_eq!(pool.print_of("it-a"), pool.print_of("en-a"));
+}
+
+#[test]
 fn the_next_poster_passes_over_one_that_looks_like_the_one_on_display() {
     let languages = ["en".to_owned()];
     let rules = Rules {
