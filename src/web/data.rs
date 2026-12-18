@@ -221,6 +221,13 @@ impl Snapshot {
                 providers.push(name.clone());
             }
         }
+        if config.alternativemovieposters.enabled
+            && !providers
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(crate::posters::amp::PROVIDER))
+        {
+            providers.push(crate::posters::amp::PROVIDER.to_owned());
+        }
         providers
     }
 

@@ -28,7 +28,7 @@ try {
   languageNames = null;
 }
 
-const PROVIDERS = { TheMovieDb: ["TMDb", "s1"], Fanart: ["Fanart", "s2"], TheTVDB: ["TheTVDB", "s3"], MoviePosterDB: ["MoviePosterDB", "s4"], Generated: ["Generated", "s5"] };
+const PROVIDERS = { TheMovieDb: ["TMDb", "s1"], Fanart: ["Fanart", "s2"], TheTVDB: ["TheTVDB", "s3"], MoviePosterDB: ["MoviePosterDB", "s4"], Generated: ["Generated", "s5"], AlternativeMoviePosters: ["AMP", "s6"] };
 const STATES = { changed: "New poster", never_changed: "Original", held: "Held", kept: "Kept by hand", failed: "Failed", no_poster: "No poster" };
 const READY = { ready: "pool ready", refresh: "pool is refreshed first", lookup: "posters are looked up first", single: "only one poster" };
 const ACTIONS = { enable: "Enabled", disable: "Disabled", priority: "Updated priority", generate: "Generated poster", withdraw: "Withdrew from rotation", pool: "Pool refreshed", rotate: "New poster", keep: "Kept", restore: "Restored", classify: "Classified", write: "Wrote", create: "Created", add: "Added to", remove: "Removed from", delete: "Deleted" };

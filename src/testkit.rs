@@ -58,6 +58,13 @@ impl Reply {
         }
     }
 
+    pub fn html(body: &str) -> Self {
+        Self {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
     pub fn status(status: u16) -> Self {
         Self {
             status,

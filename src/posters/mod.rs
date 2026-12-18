@@ -1,3 +1,4 @@
+pub(crate) mod amp;
 mod config;
 mod generate;
 pub(crate) mod generated;
@@ -47,6 +48,8 @@ pub fn jobs(config: &Config) -> Vec<JobSpec> {
 pub(crate) struct Title {
     pub(crate) id: ItemId,
     pub(crate) label: String,
+    pub(crate) name: String,
+    pub(crate) original_title: Option<String>,
     pub(crate) tag: Option<String>,
     pub(crate) blur: Option<String>,
     pub(crate) held: bool,
@@ -59,11 +62,16 @@ impl Title {
                 .tags
                 .iter()
                 .any(|tag| tag.trim().eq_ignore_ascii_case(skip_tag));
+        let label = item.label();
+        let tag = item.image_tag(ImageType::Primary).map(str::to_owned);
+        let blur = item.blur_hash(ImageType::Primary).map(str::to_owned);
         Self {
             id: item.id,
-            label: item.label(),
-            tag: item.image_tag(ImageType::Primary).map(str::to_owned),
-            blur: item.blur_hash(ImageType::Primary).map(str::to_owned),
+            label,
+            name: item.name,
+            original_title: item.original_title,
+            tag,
+            blur,
             held: item.locked || tagged,
         }
     }
@@ -114,6 +122,7 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
         return Ok(report);
     };
     let mut prints = None;
+    let amp = amp::Source::new(&config.alternativemovieposters);
     let now = ctx.now().timestamp();
     let calendar = Calendar::on(now, ctx.timezone());
 
@@ -159,7 +168,17 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
         if stale && lookups < budget {
             lookups += 1;
             let prints = prints.get_or_insert_with(|| Prints::open(&store));
-            match build(ctx.jellyfin(), prints, rules, title, now).await {
+            match build(
+                ctx.jellyfin(),
+                amp.as_ref(),
+                prints,
+                rules,
+                title,
+                now,
+                &mut report,
+            )
+            .await
+            {
                 Ok(pool) => {
                     report.aside += pool.aside.len();
                     pools.items.insert(title.id, pool);
@@ -320,12 +339,29 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
 
 async fn build(
     client: &Client,
+    amp: Option<&amp::Source>,
     prints: &mut Prints,
     rules: Rules<'_>,
     title: &Title,
     now: Timestamp,
+    report: &mut Report,
 ) -> Result<Pool, jellyfin::Error> {
-    let candidates = client.remote_images(title.id, ImageType::Primary).await?;
+    let wanted = rules.size.saturating_mul(2);
+    let (remote, extra) = tokio::join!(client.remote_images(title.id, ImageType::Primary), async {
+        match amp {
+            Some(source) => source.candidates(title, wanted).await,
+            None => Ok(Vec::new()),
+        }
+    });
+    let mut candidates = remote?;
+    match extra {
+        Ok(extra) => candidates.extend(extra),
+        Err(error) => report.error(format_args!(
+            "{}: cannot search AlternativeMoviePosters: {}",
+            title.label,
+            describe(&error)
+        )),
+    }
     let ranking = Ranking::of(candidates, rules);
     let mut sorting = Sorting::new(&ranking);
     let mut queue = ranking.posters.into_iter();
@@ -807,6 +843,7 @@ struct Pooling<'a> {
     rules: Rules<'a>,
     pools: Pools,
     prints: Prints,
+    amp: Option<amp::Source>,
     now: Timestamp,
 }
 
@@ -835,6 +872,7 @@ impl<'a> Pooling<'a> {
             rules,
             pools,
             prints: Prints::open(&store),
+            amp: amp::Source::new(&config.alternativemovieposters),
             now: Timestamp::now(),
         }
     }
@@ -844,7 +882,16 @@ impl<'a> Pooling<'a> {
         title: &Title,
         report: &mut Report,
     ) -> Result<Rebuilt, jellyfin::Error> {
-        let pool = build(&self.client, &mut self.prints, self.rules, title, self.now).await?;
+        let pool = build(
+            &self.client,
+            self.amp.as_ref(),
+            &mut self.prints,
+            self.rules,
+            title,
+            self.now,
+            report,
+        )
+        .await?;
         let (posters, aside) = (pool.posters.len(), pool.aside.len());
         report.aside += aside;
         let was = self

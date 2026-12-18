@@ -24,6 +24,25 @@ pub struct Config {
     pub min_width: u32,
     #[serde(deserialize_with = "skip_tag")]
     pub skip_tag: String,
+    #[serde(default)]
+    pub alternativemovieposters: AmpConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AmpConfig {
+    pub enabled: bool,
+    #[serde(deserialize_with = "within::<_, 1, 10>")]
+    pub max_search_pages: u32,
+}
+
+impl Default for AmpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_search_pages: 3,
+        }
+    }
 }
 
 impl Default for Config {
@@ -39,6 +58,7 @@ impl Default for Config {
             provider_priority: vec!["Fanart".into()],
             min_width: 600,
             skip_tag: "vetrina-skip".into(),
+            alternativemovieposters: AmpConfig::default(),
         }
     }
 }

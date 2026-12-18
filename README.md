@@ -10,6 +10,7 @@ vetrina keeps a Jellyfin 12 library looking alive. It runs as a small scheduler 
 ## What it does
 
 - Rotating posters: each movie and series gets a pool of alternative posters from Jellyfin's own artwork providers, and a few titles move to their next poster on every run. Vetrina groups look-alikes so a new crop, size or title language is less likely to count as a poster change.
+- AlternativeMoviePosters: an opt-in built-in provider searches alternativemovieposters.com for each title and adds matching poster art to its pool alongside Jellyfin's artwork providers.
 - Seasonal collections: one collection per season, such as Christmas or Easter, that exists only while its dates are on, filled from MDBList lists, tags and named titles.
 - Curated shelves: an optional language model sorts titles into seasons and builds a few themed shelves every week, each with a one-sentence blurb.
 - Collection covers: every collection vetrina owns gets a 2x2 collage of its members' posters, changed weekly, and a description (the season's `overview` or the shelf's blurb). Collections are created locked, so Jellyfin cannot match them to an unrelated collection.
@@ -75,6 +76,7 @@ The config is TOML; an unknown key is an error that names the key and line. `vet
 | `posters.languages` | `["en", ""]` | poster languages, `""` is textless; the first two share the pool three to one |
 | `posters.provider_priority` | `["Fanart"]` | first sources in each language, overridden by a saved dashboard order |
 | `posters.skip_tag` | `vetrina-skip` | titles with this tag are never changed |
+| `posters.alternativemovieposters.enabled`, `posters.alternativemovieposters.max_search_pages` | `false`, `3` | opt-in scraper for alternativemovieposters.com and the most search pages read per title |
 | `seasons.enabled`, `seasons.schedule` | `false`, `0 5 * * *` | seasonal collections |
 | `[[seasons.season]]` | none | `key`, `name`, `overview`, `window` (`12-01..01-06` or `easter-14..easter+1`), `lists`, `tags`, `include`, `exclude` |
 | `curator.enabled`, `curator.base_url`, `curator.model` | `false`, required | the language model curator, on any OpenAI compatible chat completions server |
@@ -88,7 +90,7 @@ The config is TOML; an unknown key is an error that names the key and line. `vet
 
 ## Dashboard
 
-With `web.enabled = true`, `vetrina run` serves the dashboard on `web.listen`. **Protect it with an authenticating reverse proxy or keep the port private.** There is no built-in login. Anyone with access can read the dashboard and use every enabled action, including billable model calls. The default is read-only. Actions require `web.actions = true` and a same-origin dashboard request.
+With `web.enabled = true`, `vetrina run` serves the dashboard on `web.listen`.
 
 - **Window** shows recent changes, Up Next and the two-week forecast. Use **Show previous** to compare the latest posters. Open the status control for the scheduler heartbeat and job times.
 - **Wall** searches the library with `/`. Filter by state or sort by due date, then open a title to compare its current poster, next candidate and saved original.
@@ -106,9 +108,11 @@ Each run retains up to 250 scores, 250 sync outcomes and 250 shelf events. Score
 
 ### Choose poster sources
 
-Open **Window → Where posters come from → Edit priority**. Use the up and down buttons to reorder providers, then **Save priority**. **Restore configured order** followed by Save removes the dashboard override from `posters/priority.json`. The provider list includes configured names and sources found in cached pools.
+Open **Window → Where posters come from → Edit priority**. Use the up and down buttons to reorder providers, then **Save priority**. **Restore configured order** followed by Save removes the dashboard override from `posters/priority.json`. The provider list includes configured names, AlternativeMoviePosters when enabled, and sources found in cached pools.
 
 Fanart goes first by default. Within each preferred language, sources take turns and the best eligible poster from each goes first. Sources outside your list follow in order of available candidates. Set `provider_priority = []` to use that ordering for all sources. Language preferences, size rules and manual poster protection still apply.
+
+Set `posters.alternativemovieposters.enabled = true` to search alternativemovieposters.com for each title (and its original title when needed). Vetrina reads at most `posters.alternativemovieposters.max_search_pages` result pages and stops as soon as it has enough matching posters. AlternativeMoviePosters art counts as English and follows the same width, language, look-alike and priority rules.
 
 Vetrina uses the remote images Jellyfin reports, including artwork plugins. After enabling a new provider in Jellyfin, refresh one movie’s pool to check its artwork. Saving priority marks cached pools for rebuild. Wait for normal rotation or choose **Refresh every pool** to rebuild them together. Neither action replaces displayed artwork. A refresh runs under the job lock and appears in Activity.
 

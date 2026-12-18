@@ -1808,6 +1808,7 @@ main > * { min-width: 0; }
 .latest .sh { align-items: center; }
 .s4 { background: #ad86d7; }
 .s5 { background: #d5ab52; }
+.s6 { background: #4a9d8f; }
 .states, .collectiongrid, .lineups, .picks { display: grid; gap: 16px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .states { grid-template-columns: repeat(3, 1fr); }
 .states a, .review-times, .review-summary p, .reviewhead, .pages { color: var(--ink-2); font-size: .875rem; text-decoration: none; }

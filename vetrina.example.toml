@@ -26,6 +26,11 @@ provider_priority = ["Fanart"]
 min_width = 600
 skip_tag = "vetrina-skip"
 
+# Opt-in built-in provider that searches alternativemovieposters.com for matching poster art.
+[posters.alternativemovieposters]
+enabled = false
+max_search_pages = 3
+
 [seasons]
 enabled = false
 schedule = "0 5 * * *"
