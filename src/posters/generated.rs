@@ -20,12 +20,16 @@ pub(crate) fn setting(cfg: &crate::config::Config) -> Option<String> {
     if !cfg.posters.enabled || !cfg.web.enabled || !cfg.web.actions || !c.enabled || cfg.dry_run {
         return None;
     }
-    let identity = serde_json::to_vec(&(
+    let chosen = (
         c.base_url.as_ref()?.as_str(),
         c.model.as_ref()?,
         c.image_model.as_ref()?,
         format!("{:?}", c.image_api),
-    ))
+    );
+    let identity = match &c.image_base_url {
+        None => serde_json::to_vec(&chosen),
+        Some(image) => serde_json::to_vec(&(chosen, image.as_str())),
+    }
     .ok()?;
     Some(format!("{:016x}", fnv(&identity)))
 }

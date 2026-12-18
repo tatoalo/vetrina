@@ -3,6 +3,7 @@ use std::fmt;
 pub const JELLYFIN_API_KEY: &str = "VETRINA_JELLYFIN_API_KEY";
 pub const MDBLIST_API_KEY: &str = "VETRINA_MDBLIST_API_KEY";
 pub const LLM_API_KEY: &str = "VETRINA_LLM_API_KEY";
+pub const IMAGE_API_KEY: &str = "VETRINA_IMAGE_API_KEY";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(Box<str>);
@@ -43,6 +44,7 @@ pub struct MissingSecret(pub &'static str);
 pub struct Secrets {
     mdblist_api_key: Option<Secret>,
     llm_api_key: Option<Secret>,
+    image_api_key: Option<Secret>,
 }
 
 impl Secrets {
@@ -50,7 +52,13 @@ impl Secrets {
         Self {
             mdblist_api_key,
             llm_api_key,
+            image_api_key: None,
         }
+    }
+
+    pub fn with_image_api_key(mut self, image_api_key: Option<Secret>) -> Self {
+        self.image_api_key = image_api_key;
+        self
     }
 
     pub fn from_env() -> Self {
@@ -58,6 +66,7 @@ impl Secrets {
             Secret::from_env(MDBLIST_API_KEY),
             Secret::from_env(LLM_API_KEY),
         )
+        .with_image_api_key(Secret::from_env(IMAGE_API_KEY))
     }
 
     pub fn mdblist_api_key(&self) -> Result<&Secret, MissingSecret> {
@@ -68,5 +77,9 @@ impl Secrets {
 
     pub fn llm_api_key(&self) -> Option<&Secret> {
         self.llm_api_key.as_ref()
+    }
+
+    pub fn image_api_key(&self) -> Option<&Secret> {
+        self.image_api_key.as_ref()
     }
 }

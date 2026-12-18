@@ -487,6 +487,7 @@ image_model='image'
     let path = "/api/generation";
     let view = body(send(&web, Method::GET, "/api/overview").await).await;
     assert_eq!(view["generation"]["enabled"], false);
+    assert_eq!(view["generation"].get("image_host"), Some(&Value::Null));
     run("posters", false, Trigger::Scheduled).await;
     assert!(model.requests().is_empty());
     assert_eq!(

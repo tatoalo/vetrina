@@ -29,6 +29,7 @@ services:
       VETRINA_JELLYFIN_API_KEY: ${VETRINA_JELLYFIN_API_KEY}
       VETRINA_MDBLIST_API_KEY: ${VETRINA_MDBLIST_API_KEY}
       VETRINA_LLM_API_KEY: ${VETRINA_LLM_API_KEY}
+      VETRINA_IMAGE_API_KEY: ${VETRINA_IMAGE_API_KEY}
     volumes:
       - ./vetrina/vetrina.toml:/config/vetrina.toml:ro
       - ./vetrina/state:/state
@@ -45,7 +46,7 @@ libraries = ["Movies", "Shows"]
 enabled = true
 ```
 
-Secrets come only from the environment and are never printed: `VETRINA_JELLYFIN_API_KEY` is required, `VETRINA_MDBLIST_API_KEY` is for season lists, `VETRINA_LLM_API_KEY` is for the curator (optional for a local model server). The image runs as uid 1000, so `./vetrina/state` must belong to uid 1000. Try a module first with `docker exec vetrina /vetrina once posters --dry-run`.
+Secrets come only from the environment and are never printed: `VETRINA_JELLYFIN_API_KEY` is required, `VETRINA_MDBLIST_API_KEY` is for season lists, `VETRINA_LLM_API_KEY` is for the curator (optional for a local model server), `VETRINA_IMAGE_API_KEY` is only for a separate `curator.image_base_url`. The image runs as uid 1000, so `./vetrina/state` must belong to uid 1000. Try a module first with `docker exec vetrina /vetrina once posters --dry-run`.
 
 ## Commands
 
@@ -83,6 +84,8 @@ The config is TOML; an unknown key is an error that names the key and line. `vet
 | `curator.max_requests` | `20` | model request budget per job run. Automatic poster creation needs at least two |
 | `curator.image_model` | unset | optional image model for automatic poster creation |
 | `curator.image_api` | `"openrouter"` | `"openrouter"` for `/images` or `"openai"` for `/images/generations` |
+| `curator.image_base_url` | unset | optional separate OpenAI compatible endpoint for the image request |
+| `curator.image_timeout_secs` | `curator.timeout_secs` | time limit for the image request, 1 to 3600 seconds |
 | `curator.headers` | empty | extra request headers; they may appear in logs, so keys belong in `VETRINA_LLM_API_KEY` |
 | `covers.enabled`, `covers.schedule` | `true`, `15 5 * * *` | collection covers and descriptions |
 | `web.enabled`, `web.listen` | `false`, `0.0.0.0:8080` | the dashboard |
@@ -126,7 +129,7 @@ Pools rebuild once after upgrading. Vetrina checks up to five times the configur
 
 ### Automatic poster creation
 
-**AI poster creation is off by default.** Enable `posters.enabled`, `curator.enabled`, `web.enabled` and `web.actions`. Set `curator.model` and `curator.image_model` to a chat model and an image model available at the same `curator.base_url`. Both use the configured headers and `VETRINA_LLM_API_KEY`. The image endpoint must return a base64 JPEG or PNG in `data[0].b64_json`. See the [OpenRouter image API](https://openrouter.ai/blog/tutorials/image-generation/) for the default endpoint.
+**AI poster creation is off by default.** Enable `posters.enabled`, `curator.enabled`, `web.enabled` and `web.actions`. Set `curator.model` to a chat model and `curator.image_model` to an image model. By default both requests go to `curator.base_url` with the configured headers and `VETRINA_LLM_API_KEY`. With `curator.image_base_url`, the image request goes there instead and carries only `VETRINA_IMAGE_API_KEY` if set, never the chat key or the configured headers. A self-hosted OpenAI compatible image server works with `image_api = "openai"`. The image endpoint must return a base64 JPEG or PNG in `data[0].b64_json`. See the [OpenRouter image API](https://openrouter.ai/blog/tutorials/image-generation/) for the default endpoint.
 
 1. In **Window → AI poster creation**, check the models and switch generation on. This authorizes recurring model charges. The selection survives restarts in `posters/generation.json`. Changing the endpoint, model or image API requires a fresh opt-in.
 2. Each scheduled poster run can create **at most one poster**. All due movies and series are eligible, including those with full pools. Vetrina follows the normal due order and skips titles it has already attempted. Manual runs, dry runs and pool refreshes never generate artwork.

@@ -14,7 +14,9 @@ use crate::journal::Trigger;
 use crate::model::ItemKind;
 use crate::report::describe;
 use crate::scheduler::{self, HEARTBEAT_STALE_AFTER};
-use crate::secret::{JELLYFIN_API_KEY, LLM_API_KEY, MDBLIST_API_KEY, Secret, Secrets};
+use crate::secret::{
+    IMAGE_API_KEY, JELLYFIN_API_KEY, LLM_API_KEY, MDBLIST_API_KEY, Secret, Secrets,
+};
 use crate::state::{self, Lock};
 
 const USAGE: &str = "\
@@ -218,9 +220,10 @@ async fn check(path: &Path, config: Config) -> anyhow::Result<ExitCode> {
         None => "not set",
     };
     println!(
-        "secrets    {JELLYFIN_API_KEY} set, {MDBLIST_API_KEY} {}, {LLM_API_KEY} {}",
+        "secrets    {JELLYFIN_API_KEY} set, {MDBLIST_API_KEY} {}, {LLM_API_KEY} {}, {IMAGE_API_KEY} {}",
         presence(MDBLIST_API_KEY),
-        presence(LLM_API_KEY)
+        presence(LLM_API_KEY),
+        presence(IMAGE_API_KEY)
     );
     let client = app.connect(Mode::DryRun).await?;
     let server = client.server();
