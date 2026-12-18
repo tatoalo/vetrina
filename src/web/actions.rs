@@ -8,15 +8,15 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use tracing::info;
 
-use super::api::stamp;
+use super::api::{sources, stamp};
 use super::{Body, Fault, Web, item_id, json as respond};
 use crate::config::Config;
 use crate::http::Http;
 use crate::jellyfin::{self, Client, Mode, Settings};
 use crate::journal::{self, Run, Trigger};
 use crate::model::ItemId;
-use crate::posters::{self, POOLS_JOB, Refreshed};
-use crate::report::{Report, describe};
+use crate::posters::{self, POOLS_JOB, Refreshed, Sources, amp};
+use crate::report::{Change, Report, describe};
 use crate::state::{Lock, StateError, StateLock, StateStore};
 
 const MAX_BODY: usize = 1024;
@@ -66,6 +66,7 @@ where
     enum Action {
         Pools,
         Priority,
+        Sources,
         Generation,
         Refresh(ItemId),
         Withdraw(ItemId),
@@ -73,6 +74,7 @@ where
     let target = match segments.as_slice() {
         ["api", "pools"] => Action::Pools,
         ["api", "priority"] => Action::Priority,
+        ["api", "sources"] => Action::Sources,
         ["api", "generation"] => Action::Generation,
         ["api", "titles", id, "pool"] => Action::Refresh(item_id(id)?),
         ["api", "titles", id, "withdraw"] => Action::Withdraw(item_id(id)?),
@@ -86,6 +88,7 @@ where
     match target {
         Action::Pools => start(web),
         Action::Priority => save_priority(web, &body.to_bytes()).await,
+        Action::Sources => switch_sources(web, &body.to_bytes()),
         Action::Generation => super::studio::toggle(web, &body.to_bytes()),
         Action::Refresh(id) => refresh_title(web, id).await,
         Action::Withdraw(id) => super::studio::withdraw(web, id, &body.to_bytes()).await,
@@ -330,9 +333,46 @@ async fn save_priority(web: &Web, body: &[u8]) -> Result<Response<Body>, Fault> 
         config.provider_priority.clone()
     };
     let mut report = Report::new("posters.priority", false);
-    report.change(
-        crate::report::Change::new("priority", "Poster providers").detail(result.join(" → ")),
-    );
+    report.change(Change::new("priority", "Poster providers").detail(result.join(" → ")));
     record(&web.state, &web.http, &mut report, started, clock);
     Ok(respond(json!({"priority":result})))
+}
+
+fn switch_sources(web: &Web, body: &[u8]) -> Result<Response<Body>, Fault> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Switch {
+        alternativemovieposters: bool,
+    }
+    if web.dry_run {
+        return Err(Fault::Forbidden(
+            "poster sources cannot change during a dry run",
+        ));
+    }
+    let switch: Switch =
+        serde_json::from_slice(body).map_err(|_| Fault::BadRequest("invalid poster source"))?;
+    let lock = hold(&web.state)?;
+    lock.claim("posters.sources");
+    let (started, clock) = (Timestamp::now(), Instant::now());
+    let enabled = switch.alternativemovieposters;
+    let configured = web.config.posters.alternativemovieposters.enabled;
+    let mut saved: Sources = web.state.load(posters::SOURCES_FILE).unwrap_or_default();
+    if enabled == configured {
+        saved.remove(amp::KEY);
+    } else {
+        saved.insert(amp::KEY.to_owned(), enabled);
+    }
+    if saved.is_empty() {
+        web.state.remove(posters::SOURCES_FILE).map(drop)
+    } else {
+        web.state.save(posters::SOURCES_FILE, &saved)
+    }
+    .map_err(|e| Fault::State(e.to_string()))?;
+    let mut report = Report::new("posters.sources", false);
+    report.change(Change::new(
+        if enabled { "enable" } else { "disable" },
+        amp::PROVIDER,
+    ));
+    record(&web.state, &web.http, &mut report, started, clock);
+    Ok(respond(sources(enabled, configured)))
 }

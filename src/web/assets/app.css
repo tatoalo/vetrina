@@ -1889,6 +1889,11 @@ main > * { min-width: 0; }
 .switch span::after { content: ""; display: block; width: 20px; height: 20px; background: var(--surface); border-radius: 50%; }
 .switch[aria-checked="true"] span { background: var(--good); }
 .switch[aria-checked="true"] span::after { margin-left: auto; }
+.source-row { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--raise); }
+.source-row > div { flex: 1 1 300px; min-width: 0; }
+.source-row > div > strong { display: block; font-size: .94rem; margin-bottom: 5px; }
+.source-row .sub { line-height: 1.65; }
+.source-row .switch:disabled { opacity: .4; cursor: default; }
 
 @media (max-width: 959px) {
   .topbar { flex-wrap: wrap; row-gap: 0; padding-top: 5px; }

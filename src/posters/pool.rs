@@ -89,16 +89,18 @@ pub struct Rules<'a> {
     pub priority: &'a [String],
     pub min_width: u32,
     pub size: usize,
+    pub amp: bool,
 }
 
 impl Rules<'_> {
     pub fn fingerprint(&self) -> String {
         format!(
-            "mix{MAIN_SHARE}|thumbs|alike|{:?}|{}|{}|{}",
+            "mix{MAIN_SHARE}|thumbs|alike|{:?}|{}|{}|{}{}",
             self.priority,
             self.languages.join(","),
             self.min_width,
-            self.size
+            self.size,
+            if self.amp { "|amp" } else { "" }
         )
     }
 }

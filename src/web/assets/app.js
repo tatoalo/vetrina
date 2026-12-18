@@ -806,7 +806,7 @@ function sourcesSection(v) {
   delete shown.original;
   const s = pools.s;
   const running = Boolean(s && s.running);
-  return block("sources", ["m", v.mix, v.posters, v.dry_run, v.actions, v.generation?.needs_image_model, running, s && s.finished, v.posters.titles], "", "Where posters come from", null, () => h("div", null,
+  return block("sources", ["m", v.mix, v.posters, v.dry_run, v.actions, v.generation?.needs_image_model, v.sources, running, s && s.finished, v.posters.titles], "", "Where posters come from", null, () => h("div", null,
     stackBar("On display now", shown, "poster"),
     originals ? note(plural(originals, "title still wears", "titles still wear") + " the poster it came with.") : null,
     stackBar("Waiting in the pools", v.mix.pools.providers, "poster"),
@@ -817,12 +817,72 @@ function sourcesSection(v) {
     v.posters.languages && v.posters.languages.length ? note("Preferred languages · " + v.posters.languages.map(language).join(", ")) : null,
     !v.posters.pools_current && Object.keys(v.mix.pools.providers).length ? note("Pool settings changed. Counts reflect the previous order until pools rebuild.", "warnnote") : null,
     v.generation?.needs_image_model && note("To enable AI poster creation, set curator.image_model in your config, restart Vetrina, then switch it on here in Window."),
+    moreSources(v),
     v.actions ? h("div", { class: "acts-row" },
       !v.dry_run && v.posters.providers.length > 1 && h("button", { type: "button", class: "btn", "data-act": "priority", on: { click: (e) => editPriority(e.currentTarget, v) } }, "Edit priority"),
       running
         ? h("button", { type: "button", class: "btn", "data-act": "pools", on: { click: (event) => openProgress(event.currentTarget) } }, icon("refresh"), "Refreshing pools: show progress")
         : h("button", { type: "button", class: "btn", "data-act": "pools", on: { click: (event) => askAll(event.currentTarget, v) } }, icon("refresh"), "Refresh every pool"),
       s && s.finished && !running ? h("span", { class: "dim" }, "Last full refresh ", stamp(s.finished)) : null) : null));
+}
+
+function moreSources(v) {
+  const amp = v.sources?.alternativemovieposters;
+  if (!amp) return null;
+  const error = h("p", { class: "serr", role: "alert" });
+  const line = amp.enabled === amp.configured ? "Title names are sent to that site as search terms."
+    : amp.enabled ? "Switched on here. Your config file says off." : "Switched off here. Your config file says on.";
+  let control = h("strong", null, amp.enabled ? "On" : "Off");
+  if (v.actions && !v.dry_run) {
+    control = button([h("span"), amp.enabled ? "On" : "Off"], async () => {
+      if (!amp.enabled) return sourceSheet(control);
+      control.disabled = true;
+      error.replaceChildren();
+      try {
+        await switchSource(false);
+      } catch (e) {
+        control.disabled = false;
+        error.textContent = e.message || refusal(e);
+      }
+    }, "switch");
+    control.dataset.act = "sources";
+    control.setAttribute("role", "switch");
+    control.setAttribute("aria-label", "AlternativeMoviePosters");
+    control.setAttribute("aria-checked", String(amp.enabled));
+    control.setAttribute("aria-describedby", "source-amp");
+  }
+  return [
+    h("h3", { class: "sub-h" }, "More sources"),
+    h("div", { class: "source-row" }, h("div", { id: "source-amp" },
+      h("strong", null, "AlternativeMoviePosters"),
+      h("p", { class: "sub" }, "Searches alternativemovieposters.com for each title and adds matching fan art to its pool."),
+      h("p", { class: "sub" }, line), error), control),
+  ];
+}
+
+function sourceSheet(opener) {
+  sheet.opener = opener;
+  sheet.act = "sources";
+  showSheet("sources", [
+    h("h2", { id: "sheet-t" }, "Search AlternativeMoviePosters?"),
+    h("p", { id: "sheet-d" }, "vetrina will look up each movie and series on alternativemovieposters.com by name and add matching fan art to its pool."),
+    note("Title names leave this server as search terms. Posters on display stay as they are until a title’s next turn."),
+    sheetAsk("Switch on", async () => {
+      try {
+        await switchSource(true);
+      } catch (e) { return e.message || refusal(e); }
+    }),
+  ]);
+}
+
+async function switchSource(enabled) {
+  const saved = await post("api/sources", { alternativemovieposters: enabled });
+  if (sheet.mode === "sources") closeSheet();
+  if (overview?.v) overview.v.sources = saved;
+  repaint();
+  main.querySelector('[data-act="sources"]')?.focus({ preventScroll: true });
+  say(enabled ? "AlternativeMoviePosters switched on" : "AlternativeMoviePosters switched off");
+  render(false);
 }
 
 function cadence(job) {

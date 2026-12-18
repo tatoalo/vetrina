@@ -417,6 +417,39 @@ async fn priority_requires_the_current_known_providers_and_survives_restart() {
 }
 
 #[tokio::test]
+async fn the_source_switch_overrides_the_config_until_it_matches_again() {
+    let dir = TempDir::new();
+    let path = "/api/sources";
+    let posters = "[posters]\nenabled = true\n";
+    let on = json!({"alternativemovieposters": true});
+    let off = web_at(&dir, OFFLINE, Secrets::default(), posters);
+    assert_eq!(
+        submit(&off, path, on.clone()).await.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    let extra = format!("{ACTIONS}{posters}");
+    let web = web_at(&dir, OFFLINE, Secrets::default(), &extra);
+    assert_eq!(
+        body(submit(&web, path, on).await).await["alternativemovieposters"],
+        json!({"enabled": true, "configured": false})
+    );
+    let reopened = web_at(&dir, OFFLINE, Secrets::default(), &extra);
+    let overview = body(send(&reopened, Method::GET, "/api/overview").await).await;
+    assert_eq!(
+        overview["sources"]["alternativemovieposters"]["enabled"],
+        true
+    );
+    let file = StateStore::open(dir.path())
+        .expect("state")
+        .path(crate::posters::SOURCES_FILE)
+        .expect("path");
+    assert!(file.exists());
+    let back = submit(&reopened, path, json!({"alternativemovieposters": false})).await;
+    assert_eq!(back.status(), StatusCode::OK);
+    assert!(!file.exists());
+}
+
+#[tokio::test]
 async fn one_opt_in_creates_one_poster_per_schedule_and_rotates_it_without_review() {
     use crate::job::Cancel;
     use crate::journal::Trigger;

@@ -268,8 +268,9 @@ impl Web {
         let rules = crate::posters::effective(&self.config.posters, &state)
             .map_err(|e| Fault::State(e.to_string()))?;
         let fingerprint = crate::posters::rules(&rules).fingerprint();
+        let amp = rules.alternativemovieposters.enabled;
         let loaded = tokio::task::spawn_blocking(move || {
-            Snapshot::load(&state, stamp, &fingerprint, rules.provider_priority)
+            Snapshot::load(&state, stamp, &fingerprint, rules.provider_priority, amp)
         })
         .await
         .map_err(|_| Fault::Unavailable("vetrina is shutting down".into()))?;

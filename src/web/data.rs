@@ -21,9 +21,10 @@ use crate::seasons::{COLLECTIONS_FILE, Recorded};
 use crate::state::StateStore;
 use crate::verdicts::{VERDICTS_FILE, Verdicts};
 
-const WATCHED: [&str; 10] = [
+const WATCHED: [&str; 11] = [
     generated::OPT_IN,
     crate::posters::PRIORITY_FILE,
+    crate::posters::SOURCES_FILE,
     generated::FILE,
     ROTATION_FILE,
     POOLS_FILE,
@@ -66,6 +67,7 @@ pub(super) struct Snapshot {
     pub(super) artwork: Result<Artwork, String>,
     pools_current: bool,
     pub(super) priority: Vec<String>,
+    pub(super) amp: bool,
     journal: Result<Journal, String>,
     verdicts: Result<Option<Verdicts>, String>,
     collections: Result<BTreeMap<SeasonKey, Recorded>, String>,
@@ -80,6 +82,7 @@ impl Snapshot {
         stamp: Stamp,
         fingerprint: &str,
         priority: Vec<String>,
+        amp: bool,
     ) -> Self {
         let rotation = state
             .load::<Rotation>(ROTATION_FILE)
@@ -143,6 +146,7 @@ impl Snapshot {
         Self {
             stamp,
             priority,
+            amp,
             artwork,
             pools_current: pools.as_ref().is_ok_and(|pools| pools.rules == fingerprint),
             rotation,
@@ -221,7 +225,7 @@ impl Snapshot {
                 providers.push(name.clone());
             }
         }
-        if config.alternativemovieposters.enabled
+        if self.amp
             && !providers
                 .iter()
                 .any(|known| known.eq_ignore_ascii_case(crate::posters::amp::PROVIDER))

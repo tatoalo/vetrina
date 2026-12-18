@@ -10,6 +10,7 @@ use crate::jellyfin::RemoteImage;
 use crate::remote;
 
 pub(crate) const PROVIDER: &str = "AlternativeMoviePosters";
+pub(crate) const KEY: &str = "alternativemovieposters";
 const SITE: &str = "https://alternativemovieposters.com/";
 const LANGUAGE: &str = "en";
 const PAGE_LIMIT: usize = 2 << 20;

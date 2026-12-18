@@ -59,6 +59,7 @@ fn pools_filter_and_rank_candidates_and_rotate_past_jellyfins_pick() {
         priority: &[],
         min_width: 600,
         size: 6,
+        amp: false,
     };
     let mut no_width = candidate("no-width", Some("en"), (0, 1500), (9.0, 50));
     no_width.width = None;
@@ -117,6 +118,7 @@ fn pools_mix_providers_in_turns_and_share_the_first_two_languages_three_to_one()
         priority: &[],
         min_width: 600,
         size: 10,
+        amp: false,
     };
     let image =
         |url: &str, language: &str, provider: &str, rating: Option<f64>, votes: Option<i32>| {
@@ -175,6 +177,7 @@ fn look_alikes_keep_the_largest_poster_and_the_rest_go_aside() {
         priority: &[],
         min_width: 600,
         size: 2,
+        amp: false,
     };
     let candidates = vec![
         candidate("small-a", Some("en"), (1000, 1500), (9.0, 100)),
@@ -231,6 +234,7 @@ fn the_preferred_provider_wins_an_equal_copy_even_on_a_later_turn() {
         priority: &["TheMovieDb".into(), "Fanart".into()],
         min_width: 600,
         size: 2,
+        amp: false,
     };
     let mut fanart = candidate("fan", Some("en"), (1000, 1500), (8.0, 10));
     fanart.provider = Some("Fanart".into());
@@ -266,6 +270,7 @@ fn a_wide_poster_wins_its_look_alikes_and_then_the_language_order() {
         priority: &[],
         min_width: 600,
         size: 2,
+        amp: false,
     };
     let candidates = vec![
         candidate("it-a", Some("it"), (2000, 3000), (9.0, 100)),
@@ -302,6 +307,7 @@ fn the_next_poster_passes_over_one_that_looks_like_the_one_on_display() {
         priority: &[],
         min_width: 600,
         size: 3,
+        amp: false,
     };
     let candidates = vec![
         candidate("a", Some("en"), (1000, 1500), (9.0, 100)),
@@ -927,6 +933,29 @@ fn priority_changes_the_first_turn_without_overriding_language_or_quality() {
             "Other",
             "TheMovieDb"
         ]
+    );
+}
+
+#[test]
+fn alternative_movie_posters_changes_the_pool_fingerprint_only_when_on() {
+    let dir = TempDir::new();
+    let state = StateStore::open(dir.path()).expect("state");
+    let off = super::Config::default();
+    assert_eq!(
+        super::rules(&off).fingerprint(),
+        r#"mix3|thumbs|alike|["Fanart"]|en,|600|8"#
+    );
+    state
+        .save(
+            super::SOURCES_FILE,
+            &json!({"alternativemovieposters": true}),
+        )
+        .expect("sources");
+    let on = super::effective(&off, &state).expect("effective");
+    assert!(on.alternativemovieposters.enabled);
+    assert_ne!(
+        super::rules(&on).fingerprint(),
+        super::rules(&off).fingerprint()
     );
 }
 

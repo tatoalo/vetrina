@@ -268,6 +268,7 @@ pub(super) async fn overview(web: &Web) -> Result<Value, Fault> {
 
     Ok(json!({
         "generation": super::studio::settings(web)?,
+        "sources": config.enabled.then(|| sources(snap.amp, config.alternativemovieposters.enabled)),
         "version": crate::VERSION,
         "now": view.at(view.now.timestamp()),
         "timezone": web.config.timezone.name(),
@@ -311,6 +312,10 @@ pub(super) async fn overview(web: &Web) -> Result<Value, Fault> {
         "due": due,
         "forecast": forecast,
     }))
+}
+
+pub(super) fn sources(enabled: bool, configured: bool) -> Value {
+    json!({ (crate::posters::amp::KEY): { "enabled": enabled, "configured": configured } })
 }
 
 pub(super) async fn seasons(web: &Web) -> Result<Value, Fault> {
