@@ -87,7 +87,7 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
     let schema = schema(&keys);
     let preamble = season_list(seasons);
     let batch_size = ctx.config().curator.classify_batch_size;
-    let mut done = 0;
+    let mut reviewed = HashSet::new();
     for batch in pending.chunks(batch_size) {
         if ctx.cancelled() || llm.exhausted() {
             break;
@@ -137,7 +137,7 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
                     seasons: verdicts,
                 },
             );
-            done += 1;
+            reviewed.insert(items[at].id);
         }
         ctx.state().save(STATE_FILE, &cache)?;
     }
@@ -149,7 +149,7 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
     if cache.titles.len() != before {
         ctx.state().save(STATE_FILE, &cache)?;
     }
-    let remaining = pending.len() - done;
+    let remaining = pending.len() - reviewed.len();
     if remaining > 0 {
         info!(
             remaining,
@@ -194,6 +194,47 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
     verdicts
         .meta
         .insert("pending".into(), remaining.to_string());
+    // Diff published scores, including answers cached by earlier previews.
+    let mut scores = Vec::new();
+    let names: BTreeMap<_, _> = items.iter().map(|item| (item.id, item)).collect();
+    for (key, values) in &verdicts.seasons {
+        let mut pairs = BTreeMap::new();
+        for old in previous.iter().flat_map(|v| v.season(key)) {
+            pairs.insert(old.item, (Some(old.confidence), None));
+        }
+        for new in values {
+            pairs.entry(new.item).or_default().1 = Some(new.confidence);
+        }
+        for (item, (before, after)) in pairs {
+            if (before != after || reviewed.contains(&item))
+                && let Some(title) = names.get(&item)
+            {
+                scores.push(super::history::Score {
+                    item,
+                    name: title.label(),
+                    key: key.clone(),
+                    before,
+                    after,
+                });
+            }
+        }
+    }
+    // When the journal cap applies, preserve changes that cross the cutoff first.
+    let qualifies =
+        |score: Option<f32>| score.is_some_and(|s| s >= ctx.config().seasons.min_confidence);
+    scores.sort_by_key(|s| {
+        (
+            qualifies(s.before) == qualifies(s.after),
+            s.before == s.after,
+        )
+    });
+    report.history.review = Some(super::history::Review {
+        revision: verdicts.generated_at,
+        model: verdicts.model.clone(),
+        evaluated: reviewed.len(),
+        pending: remaining,
+        scores,
+    });
     let summary = verdicts
         .seasons
         .iter()

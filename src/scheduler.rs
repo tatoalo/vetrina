@@ -142,7 +142,7 @@ async fn run_job(app: &App, job: &Job, dry_run: bool, shutdown: &mut Shutdown) -
     info!(job = name, "job started");
     let started = Timestamp::now();
     let cancel = Cancel::default();
-    let mut execution = pin!(app.execute(job, dry_run, &cancel));
+    let mut execution = pin!(app.execute_from(job, dry_run, &cancel, Trigger::Scheduled));
     let mut deadline: Option<Instant> = None;
     loop {
         let grace = sleep_until(deadline.unwrap_or_else(|| Instant::now() + IDLE_WAKE));

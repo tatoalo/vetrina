@@ -112,6 +112,7 @@ impl Cancel {
 pub struct Context {
     pub(crate) job: &'static str,
     pub(crate) dry_run: bool,
+    pub(crate) trigger: crate::journal::Trigger,
     pub(crate) config: Arc<Config>,
     pub(crate) jellyfin: Client,
     pub(crate) state: StateStore,

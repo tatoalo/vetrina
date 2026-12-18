@@ -28,10 +28,10 @@ try {
   languageNames = null;
 }
 
-const PROVIDERS = { TheMovieDb: ["TMDb", "s1"], Fanart: ["Fanart", "s2"], TheTVDB: ["TheTVDB", "s3"] };
+const PROVIDERS = { TheMovieDb: ["TMDb", "s1"], Fanart: ["Fanart", "s2"], TheTVDB: ["TheTVDB", "s3"], MoviePosterDB: ["MoviePosterDB", "s4"], Generated: ["Generated", "s5"] };
 const STATES = { changed: "New poster", never_changed: "Original", held: "Held", kept: "Kept by hand", failed: "Failed", no_poster: "No poster" };
 const READY = { ready: "pool ready", refresh: "pool is refreshed first", lookup: "posters are looked up first", single: "only one poster" };
-const ACTIONS = { pool: "Pool refreshed", rotate: "New poster", keep: "Kept", restore: "Restored", classify: "Classified", write: "Wrote", create: "Created", add: "Added to", remove: "Removed from", delete: "Deleted" };
+const ACTIONS = { enable: "Enabled", disable: "Disabled", priority: "Updated priority", generate: "Generated poster", withdraw: "Withdrew from rotation", pool: "Pool refreshed", rotate: "New poster", keep: "Kept", restore: "Restored", classify: "Classified", write: "Wrote", create: "Created", add: "Added to", remove: "Removed from", delete: "Deleted" };
 const STATUS = { 0: "vetrina did not answer.", 400: "The request was refused.", 404: "Not found.", 500: "vetrina could not read its state.", 502: "A service vetrina depends on failed.", 503: "vetrina is unavailable right now." };
 const TRIGGERS = { manual: ["by hand", "started by hand"], dashboard: ["from the dashboard", "started from the dashboard"] };
 const REFUSED = {
@@ -43,6 +43,13 @@ const REFUSED = {
   503: "vetrina is unavailable right now. Try again in a moment.",
 };
 const ICONS = {
+ home:'M3 9h18M5 9v11h14V9M4.5 4h15L22 9c0 3-5 3-5 0 0 3-5 3-5 0 0 3-5 3-5 0 0 3-5 3-5 0z',
+ wall:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+ collections:'M3 8h18v13H3zM5 5h14M8 2h8M9 12h6',
+ curator:'M11 3C10 10 8 12 2 13c6 1 8 3 9 9 1-6 3-8 9-9-6-1-8-3-9-10ZM19 2v6m-3-3h6',
+ activity:'M2 12h5l3-9 4 18 3-9h5',
+  calendar: "M3 5h18v16H3zM3 10h18M8 3v4M16 3v4",
+  chevron: "M9 5l7 7-7 7",
   sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4",
   moon: "M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z",
   auto: "M12 3a9 9 0 1 0 0 18zM12 3a9 9 0 0 1 0 18",
@@ -56,6 +63,7 @@ const ICONS = {
   eye: "M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12zM12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z",
   search: "M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5 20 20",
   refresh: "M20 11a8 8 0 0 0-14.3-4.9L4 8M4 4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16M20 20v-4h-4",
+  x: "M6 6l12 12M18 6 6 18",
 };
 
 const good = new Map();
@@ -266,10 +274,10 @@ async function get(path) {
   return body;
 }
 
-async function post(path) {
+async function post(path, payload) {
   let res;
   try {
-    res = await fetch(path, { method: "POST", cache: "no-store", headers: { accept: "application/json", "X-Vetrina-Action": "1" } });
+    res = await fetch(path, { method: "POST", body: payload && JSON.stringify(payload), cache: "no-store", headers: { "content-type": "application/json", accept: "application/json", "X-Vetrina-Action": "1" } });
   } catch (error) {
     throw new Fault(0, "");
   }
@@ -356,6 +364,65 @@ function tile(p, name, cls) {
     h("span", { class: "tp", "aria-hidden": "true" }, p ? provider(p.provider) : "Unknown"),
     p && p.language != null ? h("span", { class: "tl", "aria-hidden": "true" }, language(p.language)) : null,
     size(p) ? h("span", { class: "tz", "aria-hidden": "true" }, size(p)) : null);
+}
+
+function fullSize(p) {
+  return "img/remote/" + encodeURIComponent(p.key) + "?full=1";
+}
+
+function zoom(list, index, name, compare = false) {
+  const p = list[index];
+  const role = compare ? (index ? "Copy " + index : "Kept poster") : "Pool poster " + (index + 1);
+  const label = role + " for " + name;
+  const thumb = remote(p, label);
+  if (!p.key) return thumb;
+  const link = h("a", { class: "zoom", href: fullSize(p), "aria-label": "View " + label, "aria-haspopup": "dialog" }, thumb);
+  link.addEventListener("click", (event) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    showFull(list, index, name, compare, link);
+  });
+  return link;
+}
+
+function showFull(list, index, name, compare, opener) {
+  const el = h("dialog", { id: "viewer", class: "viewer", "aria-label": name + (compare ? " artwork comparison" : " poster pool") });
+  const control = (label, glyph, click) => h("button", { type: "button", "aria-label": label, on: { click } }, icon(glyph));
+  const close = control("Close", "x", () => el.close());
+  const frame = h("div", { class: "vframe" });
+  const caption = h("div", { "aria-live": "polite", "aria-atomic": "true" });
+  const step = (direction) => {
+    index = (index + direction + list.length) % list.length;
+    const p = list[index];
+    const role = compare ? (index ? "Set aside" : "Kept") : (p.on_display ? "On display" : p.next_try ? "Next" : "In the pool");
+    const alt = name + " · " + role + " · " + describe(p);
+    const img = h("img", { alt, decoding: "async" });
+    frame.replaceChildren(img);
+    img.addEventListener("error", () => img.replaceWith(h("p", { class: "vfail", role: "alert" }, "The full-size poster could not be loaded.")));
+    img.src = fullSize(p);
+    caption.replaceChildren(h("strong", null, role + " · " + (index + 1) + " of " + list.length),
+      h("span", null, [describe(p), size(p)].filter(Boolean).join(" · ")));
+  };
+  const more = list.length > 1;
+  el.append(close, h("figure", null, frame, h("figcaption", null,
+    more && control("Previous poster", "back", () => step(-1)), caption,
+    more && control("Next poster", "arrow", () => step(1)))));
+  el.addEventListener("keydown", (event) => {
+    if (more && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
+      event.preventDefault();
+      step(event.key === "ArrowRight" ? 1 : -1);
+    }
+  });
+  el.addEventListener("click", (event) => {
+    if (event.target === el || event.target === frame || event.target.tagName === "FIGURE") el.close();
+  });
+  el.addEventListener("close", () => {
+    el.remove();
+    if (opener.isConnected) opener.focus({ preventScroll: true });
+  });
+  step(0);
+  document.body.append(el);
+  el.showModal();
 }
 
 function original(id, name) {
@@ -461,7 +528,7 @@ function jellyfinBanner(j) {
 function renderStatus() {
   const o = overview;
   const kids = [];
-  const sig = JSON.stringify([o && (o.v ? [o.v.dry_run, o.v.jellyfin, o.v.heartbeat_secs > 180, o.v.heartbeat_secs == null, o.v.jobs, o.v.version, o.v.timezone, o.v.actions] : o.e.message), staleSince]);
+  const sig = JSON.stringify([o && (o.v ? [o.v.dry_run, o.v.curator, o.v.classify, o.v.jellyfin, o.v.heartbeat_secs > 180, o.v.heartbeat_secs == null, o.v.jobs, o.v.version, o.v.timezone, o.v.actions] : o.e.message), staleSince]);
   if (sig === statusSig) return;
   statusSig = sig;
   if (!o) {
@@ -470,23 +537,27 @@ function renderStatus() {
   }
   if (o.v) {
     const v = o.v;
-    kids.push(v.dry_run ? chip("Dry run: nothing is written", "warn", "eye") : h("span", { class: "chip" }, h("i", { class: "dot", "aria-hidden": "true" }), "Live"));
-    if (v.jellyfin && v.jellyfin.reachable) {
-      kids.push(h("span", { class: "chip", title: v.jellyfin.server || "" }, "Jellyfin " + (v.jellyfin.version || "")));
-    } else {
+    const nav = document.querySelector('[data-nav="curator"]');
+    nav.hidden = !v.curator;
+    nav.href = v.classify ? "#/curator/matches" : "#/curator/shelves";
+    if (v.dry_run) kids.push(chip("Dry run · Jellyfin changes are previews", "warn", "eye"));
+    const failed = v.jobs.filter((job) => job.enabled && job.last_run?.errors);
+    if (failed.length) kids.push(h("a", { class: "chip crit", href: "#/activity?errors=1" }, icon("warn"),
+      "Last run failed · " + failed.map((job) => jobName(job.name)).join(", ")));
+    if (!v.jellyfin?.reachable) {
       kids.push(chip("Jellyfin unreachable", "crit", "warn"));
     }
     if (v.heartbeat_secs == null || v.heartbeat_secs > 180) {
       kids.push(chip(v.heartbeat_secs == null ? "Scheduler heartbeat missing" : "Scheduler silent for " + span(v.heartbeat_secs), "crit", "warn"));
     }
-    const next = (v.jobs || []).filter((j) => j.enabled && j.next_run).sort((a, b) => Date.parse(a.next_run) - Date.parse(b.next_run))[0];
-    if (next) {
-      kids.push(h("span", { class: "chip" }, icon("clock"), h("span", null, "Next: " + jobName(next.name) + ", ", stamp(next.next_run, "both"))));
-    }
+
   } else {
     kids.push(chip("vetrina: " + (STATUS[o.e.status] || "error") + " " + o.e.message, "crit", "warn"));
   }
   if (staleSince) kids.push(chip("Refresh failed, showing data from " + F.time.format(new Date(staleSince)), "warn", "warn"));
+  const health = document.getElementById("health");
+  health.classList.toggle("attention", Boolean(kids.length));
+  health.replaceChildren(h("i", { class: "dot" }), kids.length ? "Status" : "Live", icon("chevron"));
   statusBar.replaceChildren(...kids);
   footText.textContent = o.v ? "vetrina " + o.v.version + " · server time zone " + o.v.timezone + " · times shown in yours" + (o.v.actions ? "" : " · read-only") : "vetrina";
 }
@@ -495,51 +566,8 @@ function canAct() {
   return Boolean(overview && overview.v && overview.v.actions);
 }
 
-function stat(num, lbl, sub, href, cls) {
-  return h(href ? "a" : "div", { class: "tile-s" + (cls ? " " + cls : ""), href }, h("p", { class: cls ? "big" : "num" }, num), h("p", { class: "lbl" }, lbl), sub ? h("p", { class: "sub" }, sub) : null);
-}
-
 function meter(v, text) {
   return h("div", { class: "meter", role: "img", "aria-label": text }, h("span", { vars: { "--v": v } }));
-}
-
-function heroTile(p) {
-  if (!p.enabled) return stat("Off", "the posters module is turned off", null, null, "headline");
-  const total = p.titles;
-  const el = stat([nf.format(p.changed), total != null ? h("span", { class: "of" }, " of " + nf.format(total)) : null], "titles wearing a new poster",
-    plural(p.never_changed, "title still on its original", "titles still on their original") + " · " + plural(p.originals.count, "original", "originals") + " saved (" + megabytes(p.originals.bytes) + ")",
-    "#/wall?state=changed", "headline");
-  el.insertBefore(total ? meter(p.changed / total, pf.format(p.changed / total) + " of the library wears a new poster") : note("Library size unknown while Jellyfin is unreachable"), el.lastChild);
-  return el;
-}
-
-function tonightTile(v) {
-  const night = v.forecast && v.forecast[0];
-  if (!v.posters.enabled || !night) return stat("—", v.posters.enabled ? "next run unknown while Jellyfin is unreachable" : "no poster changes: the module is off");
-  return stat(nf.format(night.changes), (night.changes === 1 ? "poster " : "posters ") + (v.dry_run ? "would change " : "change ") + when(Date.parse(night.run)).replace(/^(tonight|today|tomorrow) /, "$1 at "),
-    night.waiting ? plural(night.waiting, "more title waits", "more titles wait") + " for a later night" : "limit " + v.posters.max_per_run + " a night", "#/wall?sort=due");
-}
-
-function seasonTile(res) {
-  if (!res.v) return stat("—", "seasons could not be read");
-  const s = res.v;
-  if (!s.enabled) return stat("Off", "seasons are turned off");
-  const on = s.seasons.find((x) => x.active);
-  const next = s.seasons.filter((x) => x.occurrence && x.occurrence.opens_in != null).sort((a, b) => a.occurrence.opens_in - b.occurrence.opens_in)[0];
-  const pick = on || next;
-  if (!pick) return stat("None", "no season is on");
-  const c = pick.collection;
-  const sub = !on ? "no season is on today" : c && c.members ? plural(c.members.length, "title", "titles") + " in the collection" : c ? "collection members unknown" : "no collection yet";
-  return stat(pick.name, seasonState(pick).replace(" · ", ", "), sub, "#/season/" + encodeURIComponent(pick.key));
-}
-
-function shelfTile(res, v) {
-  if (!res.v) return stat("—", "shelves could not be read");
-  const c = res.v;
-  if (!c.enabled || !c.shelves_enabled) return stat("Off", "the curator's shelves are off");
-  const count = c.shelves.reduce((sum, x) => sum + (x.members ? x.members.length : 0), 0);
-  const job = v.jobs.find((j) => j.name === "curator.shelves");
-  return stat(plural(c.shelves.length, "shelf", "shelves"), "this week" + (count ? ", " + plural(count, "title", "titles") : ""), job && job.next_run ? ["new shelves ", stamp(job.next_run, "when")] : null);
 }
 
 function flipCard(r) {
@@ -576,7 +604,7 @@ function flipCard(r) {
 function changedSection(v) {
   const p = v.posters;
   const list = v.recent || [];
-  return block("changed", ["c", p.enabled, list, v.jobs.find((j) => j.name === "posters")], "wide window", "Just changed",
+  return block("changed", ["c", p.enabled, list, v.jobs.find((j) => j.name === "posters")], "wide latest", "Just changed",
     list.length ? () => ["latest ", stamp(list[0].at, "when")] : null,
     () => {
       if (!p.enabled) return blank("The posters module is off.", "Nothing rotates until it is turned on again.");
@@ -586,8 +614,19 @@ function changedSection(v) {
       }
       return h("div", null,
         h("ol", { class: "prints changed" }, list.slice(0, 12).map(flipCard)),
-        h("p", { class: "more" }, h("a", { href: "#/wall?sort=changed" }, "Every changed title on the wall"), icon("arrow")));
-    });
+        h("p", { class: "more" }, h("a", { href: "#/wall?state=changed" }, "Every changed title on the wall"), icon("arrow")));
+    }, p.enabled && list.some((x) => x.replaced) ? () => {
+      const toggle = button([icon("flip"), "Show previous"], () => {
+        const previous = toggle.getAttribute("aria-pressed") !== "true";
+        toggle.setAttribute("aria-pressed", String(previous));
+        toggle.replaceChildren(icon("flip"), previous ? "Show current" : "Show previous");
+        for (const flip of toggle.closest("section").querySelectorAll(".flipbtn")) {
+          if (flip.getAttribute("aria-pressed") !== String(previous)) flip.click();
+        }
+      });
+      toggle.setAttribute("aria-pressed", "false");
+      return toggle;
+    } : null);
 }
 
 function nextCard(t) {
@@ -725,7 +764,7 @@ function ribbon(seasons, today, linked) {
 function seasonsSection(res) {
   if (res.e) return failed("seasons", "Seasons", res);
   const s = res.v;
-  return block("seasons", ["s", s], "", "Seasons", () => "today " + F.dm.format(day(s.today)), () => {
+  return block("seasons", ["s", s], "wide", "Seasons", () => "today " + F.dm.format(day(s.today)), () => {
     if (!s.enabled) return blank("Seasons are turned off.", "No seasonal collection is kept.");
     if (!s.seasons.length) return blank("No seasons are configured.");
     return ribbon(s.seasons, s.today, true);
@@ -767,48 +806,23 @@ function sourcesSection(v) {
   delete shown.original;
   const s = pools.s;
   const running = Boolean(s && s.running);
-  return block("sources", ["m", v.mix, v.posters.languages, v.actions, running, s && s.finished, v.posters.titles], "", "Where posters come from", null, () => h("div", null,
+  return block("sources", ["m", v.mix, v.posters, v.dry_run, v.actions, v.generation?.needs_image_model, running, s && s.finished, v.posters.titles], "", "Where posters come from", null, () => h("div", null,
     stackBar("On display now", shown, "poster"),
     originals ? note(plural(originals, "title still wears", "titles still wear") + " the poster it came with.") : null,
     stackBar("Waiting in the pools", v.mix.pools.providers, "poster"),
+    v.posters.provider_priority?.length ? note("First in each language · " + v.posters.provider_priority.map(provider).join(" → ")) : null,
+    v.mix.aside ? note(plural(v.mix.aside, "look-alike", "look-alikes") + " set aside. Open a title to compare copies.") : null,
     h("h3", { class: "sub-h" }, "Languages in the pools"),
     languageBars(v.mix.pools.languages),
-    v.posters.languages && v.posters.languages.length ? note("Preferred, in order: " + v.posters.languages.map(language).join(", ")) : null,
+    v.posters.languages && v.posters.languages.length ? note("Preferred languages · " + v.posters.languages.map(language).join(", ")) : null,
+    !v.posters.pools_current && Object.keys(v.mix.pools.providers).length ? note("Pool settings changed. Counts reflect the previous order until pools rebuild.", "warnnote") : null,
+    v.generation?.needs_image_model && note("To enable AI poster creation, set curator.image_model in your config, restart Vetrina, then switch it on here in Window."),
     v.actions ? h("div", { class: "acts-row" },
+      !v.dry_run && v.posters.providers.length > 1 && h("button", { type: "button", class: "btn", "data-act": "priority", on: { click: (e) => editPriority(e.currentTarget, v) } }, "Edit priority"),
       running
         ? h("button", { type: "button", class: "btn", "data-act": "pools", on: { click: (event) => openProgress(event.currentTarget) } }, icon("refresh"), "Refreshing pools: show progress")
         : h("button", { type: "button", class: "btn", "data-act": "pools", on: { click: (event) => askAll(event.currentTarget, v) } }, icon("refresh"), "Refresh every pool"),
       s && s.finished && !running ? h("span", { class: "dim" }, "Last full refresh ", stamp(s.finished)) : null) : null));
-}
-
-function fan(members) {
-  return h("span", { class: "fan", "aria-hidden": "true" }, (members || []).slice(0, 4).map((m) => art(m.id, m.tag, "", "48px", "fanp")));
-}
-
-function shelfThumb(s) {
-  return s.tag ? art(s.id, s.tag, "", "48px", "cover", () => fan(s.members)) : fan(s.members);
-}
-
-function shelvesSection(res) {
-  if (res.e) return failed("shelves", "This week's shelves", res);
-  const c = res.v;
-  return block("shelves", ["sh", c], "", "This week's shelves", c.enabled ? () => c.model : null, () => {
-    if (!c.enabled) return blank("The curator is turned off.");
-    const kids = [];
-    if (!c.shelves_enabled) kids.push(blank("Shelves are turned off.", "Titles are still classified for seasons."));
-    else if (!c.shelves.length) kids.push(blank("No shelves this week.", "The curator builds " + plural(c.shelf_count, "shelf", "shelves") + " at its next run."));
-    else {
-      kids.push(h("ul", { class: "rows" }, c.shelves.map((s) => h("li", null,
-        h("a", { class: "row", href: "#/shelf/" + encodeURIComponent(s.id) },
-          shelfThumb(s),
-          h("span", { class: "rname" }, s.name || "Unnamed shelf"),
-          h("span", { class: "rnum" }, s.members ? nf.format(s.members.length) : "?"))))));
-    }
-    const k = c.classification;
-    if (k) kids.push(note((k.titles != null ? nf.format(k.classified) + " of " + plural(k.titles, "title", "titles") + " classified" : "Classified") + " by " + k.model + ", " + when(Date.parse(k.generated_at)) + (k.pending ? " · " + nf.format(k.pending) + " pending" : "")));
-    if (c.past && c.past.length) kids.push(h("p", { class: "note" }, h("span", { class: "dim" }, "Earlier: "), c.past.slice(-6).reverse().join(" · ")));
-    return h("div", null, kids);
-  });
 }
 
 function cadence(job) {
@@ -861,30 +875,6 @@ function runsSection(res, v) {
     }
     return h("div", null, h("ul", { class: "rows" }, a.runs.map(runRow)), h("p", { class: "more" }, h("a", { href: "#/activity" }, "All activity"), icon("arrow")));
   });
-}
-
-function homeView(d) {
-  const o = d.overview;
-  document.title = "vetrina";
-  if (o.e) return [failed("ov", "The overview", o, "wide"), seasonsSection(d.seasons), shelvesSection(d.curator)];
-  const v = o.v;
-  return [
-    { key: "h1", sig: "h1", build: () => h("h1", { class: "vh", tabindex: "-1" }, "Overview") },
-    jellyfinBanner(v.jellyfin),
-    {
-      key: "tiles",
-      sig: JSON.stringify(["t", v.posters, v.forecast && v.forecast[0], v.dry_run, d.seasons.v && d.seasons.v.seasons, d.curator.v && d.curator.v.shelves, v.jobs]),
-      build: () => h("section", { class: "tiles wide", "aria-label": "Headlines" }, heroTile(v.posters), tonightTile(v), seasonTile(d.seasons), shelfTile(d.curator, v)),
-    },
-    changedSection(v),
-    nextSection(v),
-    forecastSection(v),
-    seasonsSection(d.seasons),
-    sourcesSection(v),
-    shelvesSection(d.curator),
-    scheduleSection(v),
-    runsSection(d.activity, v),
-  ];
 }
 
 function parseRoute() {
@@ -990,7 +980,7 @@ function wallControls() {
   const chips = h("div", { class: "chips", role: "group", "aria-label": "Filter by state" });
   wall.chips = chips;
   return h("section", { class: "controls wide", "aria-label": "Filters" },
-    h("h1", { class: "vh", tabindex: "-1" }, "Wall of titles"),
+    h("h1", { tabindex: "-1" }, "Wall"),
     h("label", { class: "searchbox" }, icon("search"), h("span", { class: "vh" }, "Search titles by name"), search),
     chips,
     h("div", { class: "selects" },
@@ -1066,7 +1056,8 @@ function wallView(d, r, fresh) {
   return null;
 }
 
-function poolTile(p, i, name) {
+function poolTile(posters, i, name, id) {
+  const p = posters[i];
   const flags = [];
   if (p.on_display) flags.push(chip("On display", "ok", "check"));
   if (p.next_try) flags.push(chip("Next", "acc", "arrow"));
@@ -1074,10 +1065,38 @@ function poolTile(p, i, name) {
   return h("li", { class: "pc" + (p.on_display ? " current" : "") },
     h("div", { class: "pp" },
       h("span", { class: "idx" }, String(i + 1)),
-      remote(p, "Pool poster " + (i + 1) + " for " + name),
+      zoom(posters, i, name),
       flags.length ? h("p", { class: "flags" }, flags) : null),
     h("p", { class: "sub" }, describe(p)),
-    size(p) ? h("p", { class: "sub dim" }, size(p)) : null);
+    size(p) ? h("p", { class: "sub dim" }, size(p)) : null,
+    p.generated && h("p", { class: "sub" }, p.generated.model, " · ", stamp(p.generated.created)),
+    p.generated?.withdraw && button("Withdraw", (e) => withdrawSheet(e.currentTarget, id, name, p.generated.withdraw), "reset"));
+}
+
+function lookAlikes(t, pool, name) {
+  if (!pool.aside?.length) return null;
+  const groups = pool.posters.flatMap((kept, index) => {
+    const copies = pool.aside.filter((p) => p.alike === kept.key).sort((a, b) => a.distance - b.distance);
+    if (!copies.length) return [];
+    const family = [kept, ...copies];
+    const card = (p, i) => [
+      h("div", { class: "pp" }, i === 0 && h("span", { class: "idx" }, String(index + 1)), zoom(family, i, name, true)),
+      h("p", { class: "sub" }, provider(p.provider)),
+      h("p", { class: "sub dim" }, language(p.language)),
+      p.width && p.height ? h("p", { class: "sub dim dimensions" }, p.width + "×" + p.height) : null,
+      p.on_display && h("p", { class: "sub showing" }, "On display"),
+    ];
+    return [h("li", { class: "lgroup" },
+      h("div", { class: "lkeep" }, h("p", { class: "lhead" }, icon("check"), "Kept"), card(kept, 0)),
+      h("div", null, h("p", { class: "lhead" }, plural(copies.length, "copy", "copies") + " set aside"),
+        h("ol", { class: "lcopies" }, copies.map((p, j) => h("li", null, card(p, j + 1))))))];
+  });
+  const el = details("aside-" + t.id, [icon("chevron"), plural(pool.aside.length, "look-alike", "look-alikes") + " set aside"],
+    h("div", null,
+      note("Vetrina prefers copies at least 1,000 px wide, then your language order, resolution and provider priority. Open a poster to compare versions."),
+      h("ol", { class: "lgroups" }, groups)), false);
+  el.classList.add("lookalikes");
+  return el;
 }
 
 function historyItem(e, name) {
@@ -1128,7 +1147,7 @@ function titleView(d, r) {
   ];
   const head = {
     key: "t-hero",
-    sig: JSON.stringify(["h", t.id, t.tag, t.name, t.state, t.changed, t.due, t.provider, t.language, t.original, t.kind, t.year]),
+    sig: JSON.stringify(["h", t.id, t.tag, t.name, t.state, t.changed, t.due, t.provider, t.language, t.original, t.kind, t.year, t.pool]),
     build() {
       const coming = t.pool && t.pool.posters.find((p) => p.next_try);
       const nextArt = coming ? remote(coming, "Next poster for " + name, "big") : null;
@@ -1152,16 +1171,21 @@ function titleView(d, r) {
   const pool = t.pool;
   const said = poolNotes.get(t.id);
   const busy = poolBusy.has(t.id);
-  const poolSec = block("t-pool", ["p", pool, t.state, canAct(), busy, said], "wide", "The pool", pool ? () => [plural(pool.posters.length, "poster", "posters") + " · fetched ", stamp(pool.fetched)] : null, () => {
+  const poolSec = block("t-pool", ["p", pool, t.state, canAct(), busy, said], "wide", "The pool", pool ? () => [plural(pool.posters.length, "poster", "posters"), pool.fetched ? [" · fetched ", stamp(pool.fetched)] : " · awaiting remote lookup"] : null, () => {
     const kids = [];
     if (said) kids.push(h("p", { class: "pnote" + (said.ok ? "" : " bad") }, icon(said.ok ? "check" : "warn"), h("span", null, said.text)));
     if (!pool) {
       kids.push(blank("No pool yet.", "vetrina looks up posters the next time this title is due."));
       return h("div", null, kids);
     }
-    if (!pool.usable) kids.push(note("This pool is due for a refresh: the next run looks the posters up again before it picks one.", "warnnote"));
+    if (!pool.usable) kids.push(note("Vetrina will refresh this pool before choosing the next poster.", "warnnote"));
+    else if (!pool.posters.length) kids.push(note("No eligible posters found."));
+    else if (!pool.posters.some((p) => p.next_try) && ["never_changed", "changed", "failed"].includes(t.state)) {
+      kids.push(note("Rotation waits until this pool has a distinct alternative."));
+    }
     if (["held", "kept", "no_poster"].includes(t.state)) kids.push(note("vetrina does not rotate this title (" + (STATES[t.state] || t.state).toLowerCase() + ")."));
-    kids.push(h("ol", { class: "prints pool" }, pool.posters.map((p, i) => poolTile(p, i, name))));
+    kids.push(h("ol", { class: "prints pool" }, pool.posters.map((_, i) => poolTile(pool.posters, i, name, t.id))));
+    kids.push(lookAlikes(t, pool, name));
     return h("div", null, kids);
   }, canAct() ? () => {
     const ic = icon("refresh");
@@ -1187,10 +1211,11 @@ function titleView(d, r) {
           h("td", { class: "val" }, s.confidence == null ? "—" : pf.format(s.confidence)))))));
     } else kids.push(note("No season claims this title."));
     if (t.shelves.length) kids.push(h("p", { class: "shelfchips" }, "Shelves: ", t.shelves.map((s) => h("a", { class: "chip", href: "#/shelf/" + encodeURIComponent(s.id) }, s.name))));
-    else kids.push(note("Not on any shelf this week."));
+    else if (overview.v?.shelves) kids.push(note("Not on any shelf this week."));
     return h("div", null, kids);
   });
-  return [jellyfinBanner(t.jellyfin), head, poolSec, histSec, tagsSec];
+  return [jellyfinBanner(t.jellyfin), head, poolSec,
+    titleDecisions(t), histSec, tagsSec];
 }
 
 function memberCard(m) {
@@ -1219,7 +1244,8 @@ function blurb(text) {
 function backLink(fallback) {
   const a = h("a", { href: fallback }, icon("back"), "Back");
   a.addEventListener("click", (event) => {
-    if (navigations > 0) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (history.state?.vetrinaBack) {
       event.preventDefault();
       history.back();
     }
@@ -1241,7 +1267,7 @@ function seasonView(d, r) {
     {
       key: "se-hero",
       sig: JSON.stringify(["se", s, all.today, all.enabled]),
-      build: () => h("section", { class: "hero wide window" }, backLink("#/"),
+      build: () => h("section", { class: "hero wide window" }, backLink("#/collections"),
         h("div", { class: "frames", "data-n": 1 }, c ? cover(c, s.name + " collection") : h("div", { class: "print tile big" }, h("span", { class: "tp" }, s.name), h("span", { class: "tl" }, "no collection"))),
         h("div", { class: "facts" },
           h("h1", { tabindex: "-1" }, s.name),
@@ -1272,16 +1298,24 @@ function shelfView(d, r) {
     {
       key: "sf-hero",
       sig: JSON.stringify(["sf", s.id, s.name, s.created_at, s.tag, s.overview, c.model, s.members && s.members.slice(0, 4), s.members && s.members.length, others.map((x) => [x.id, x.name])]),
-      build: () => h("section", { class: "hero wide window" }, backLink("#/"),
+      build: () => h("section", { class: "hero wide window" }, backLink("#/collections"),
         h("div", { class: "frames", "data-n": 1 }, cover(s, s.name)),
         h("div", { class: "facts" },
           h("h1", { tabindex: "-1" }, s.name),
-          h("p", { class: "lead" }, "Built by ", h("code", null, c.model), " · ", stamp(s.created_at, "when"), s.members ? " · " + plural(s.members.length, "title", "titles") : ""),
+          h("p", { class: "lead" }, "Built by ", h("code", null, s.model || c.model), " · ", stamp(s.created_at, "when"), s.members ? " · " + plural(s.members.length, "title", "titles") : ""),
           blurb(s.overview),
           others.length ? h("p", { class: "shelfchips" }, "Other shelves: ", others.map((x) => h("a", { class: "chip", href: "#/shelf/" + encodeURIComponent(x.id) }, x.name))) : null)),
     },
     block("sf-members", ["sfm", s.members], "wide", "On the shelf", null, () => members(s.members)),
   ];
+}
+
+function changeSubject(c) {
+  let href;
+  if (c.season) href = "#/season/" + encodeURIComponent(c.season);
+  else if (c.shelf) href = "#/shelf/" + c.shelf;
+  else if (c.item && ["keep", "restore", "classify", "generate", "withdraw"].includes(c.action)) href = "#/title/" + c.item;
+  return href ? h("a", { href }, c.subject) : h("span", null, c.subject);
 }
 
 function changeList(run) {
@@ -1311,7 +1345,7 @@ function changeList(run) {
   if (rest.length) {
     kids.push(h("ul", { class: "rows changes" }, rest.map((c) => h("li", null,
       h("span", { class: "act" }, ACTIONS[c.action] || c.action),
-      c.item && ["keep", "restore", "classify"].includes(c.action) ? h("a", { href: "#/title/" + encodeURIComponent(c.item) }, c.subject) : h("span", null, c.subject),
+      changeSubject(c),
       c.detail ? h("span", { class: "dim" }, " · " + c.detail) : null))));
   }
   if (run.cut) kids.push(note(plural(run.cut, "more change was", "more changes were") + " not kept in the journal."));
@@ -1343,7 +1377,10 @@ function runCard(run) {
           h("span", { class: "tag" }, TRIGGERS[run.trigger] ? TRIGGERS[run.trigger][1] : "scheduled"),
           run.dry_run ? h("span", { class: "tag warn" }, icon("eye"), "dry run") : null,
           outcome(run),
-          run.skipped ? h("span", { class: "dim" }, nf.format(run.skipped) + " skipped") : null)),
+          run.skipped ? h("span", { class: "dim" }, nf.format(run.skipped) + " skipped") : null,
+          run.aside ? h("span", { class: "dim" }, plural(run.aside, "look-alike", "look-alikes") + " set aside") : null)),
+      run.evaluated != null && note(plural(run.evaluated, "title evaluated", "titles evaluated") + " · " + run.pending + " pending"),
+      run.history_cut ? note(plural(run.history_cut, "curator entry omitted", "curator entries omitted") + " due to retention limits.") : null,
       errorCount ? errorBox(key, errs, errorCount, run.errors_cut) : null,
       run.changes.length ? changeList(run) : run.changed ? note(plural(run.changed, "change", "changes") + ", none kept in the journal.") : errorCount ? null : note("Nothing to change.")),
   };
@@ -1514,10 +1551,10 @@ function keep(text) {
 
 function poolResult(r) {
   const n = Number(r.posters) || 0;
-  if (r.was == null) return "Pool refreshed: " + plural(n, "poster", "posters") + ".";
-  if (!r.was) return "Pool built: " + plural(n, "poster", "posters") + ".";
-  if (r.was === n) return "Pool refreshed: still " + plural(n, "poster", "posters") + ".";
-  return "Pool refreshed: " + plural(n, "poster", "posters") + ", was " + nf.format(r.was) + ".";
+  const total = plural(n, "remote poster", "remote posters");
+  const aside = r.aside ? " " + plural(r.aside, "look-alike", "look-alikes") + " set aside." : "";
+  const previous = r.was && r.was !== n ? " (previously " + nf.format(r.was) + ")" : "";
+  return "Kept " + total + previous + "." + aside;
 }
 
 function askOne(opener, t, name) {
@@ -1526,10 +1563,8 @@ function askOne(opener, t, name) {
   sheet.opener = opener;
   sheet.act = "pool";
   showSheet("one", [
-    sheetHead("Refresh the pool for " + name + "?", pool
-      ? "vetrina asks Jellyfin again for every poster on offer and rebuilds this title's " + plural(pool.posters.length, "alternative", "alternatives") + "."
-      : "vetrina asks Jellyfin for every poster on offer and builds this title's pool."),
-    pills([about(per), pool ? "pool built " + rel(Date.parse(pool.fetched)) : "no pool yet"]),
+    sheetHead("Refresh the pool for " + name + "?", "Vetrina checks Jellyfin’s artwork providers and sets aside look-alikes. Generated posters stay in the pool."),
+    pills([about(per), pool?.fetched ? "pool built " + rel(Date.parse(pool.fetched)) : "no remote pool yet"]),
     keep("The poster on display stays as it is."),
     sheetAsk("Refresh pool", () => {
       closeSheet();
@@ -1656,8 +1691,9 @@ function resultSheet() {
       : when.concat([". The run is listed under ", where, "."]), v.kind),
     v.kind === "bad" ? null : h("dl", { class: "stat" },
       box(r.pools, r.pools === 1 ? "pool rebuilt" : "pools rebuilt"),
-      box(r.posters, "posters to choose from"),
-      box(r.errors, r.errors === 1 ? "error" : "errors", r.errors > 0)),
+      box(r.posters, "remote posters kept"),
+      r.aside != null ? box(r.aside, r.aside === 1 ? "look-alike set aside" : "look-alikes set aside") : null,
+      r.aside == null || r.errors ? box(r.errors, r.errors === 1 ? "error" : "errors", r.errors > 0) : null),
     h("div", { class: "acts" }, h("button", { type: "button", class: "go", "data-first": "", on: { click: closeSheet } }, "Done")),
   ]);
 }
@@ -1684,7 +1720,7 @@ async function pollPools() {
   if (s.running) pools.timer = setTimeout(pollPools, document.visibilityState === "visible" ? 1500 : 6000);
   if (was && !s.running) {
     pools.done = Boolean(s.result);
-    say(s.result ? verdict(s.result).title + ": " + plural(s.result.pools, "pool", "pools") + " rebuilt, " + plural(s.result.errors, "error", "errors") + "." : "The pool refresh stopped.");
+    say(s.result ? verdict(s.result).title + ": " + plural(s.result.pools, "pool", "pools") + " rebuilt, " + (s.result.aside ? plural(s.result.aside, "look-alike", "look-alikes") + " set aside, " : "") + plural(s.result.errors, "error", "errors") + "." : "The pool refresh stopped.");
     if (sheet.mode === "progress") resultSheet();
     render(false);
   } else if (first || was !== s.running) {
@@ -1714,12 +1750,415 @@ function renderPill() {
   }
 }
 
+function section(key, data, build) {
+  return { key, sig: JSON.stringify(data), build };
+}
+
+function heading(title, extra) {
+  return h("div", { class: "pagehead wide" }, h("h1", { tabindex: "-1" }, title), extra);
+}
+
+function textLink(href, text) {
+  return h("a", { class: "textlink", href }, text, icon("arrow"));
+}
+
+function button(text, fn, cls = "btn") {
+  return h("button", { class: cls, type: "button", on: { click: fn } }, text);
+}
+
+function prints(list, fallback) {
+  if (!list?.length) return h("span", { class: "stamp-icon" }, icon(fallback));
+  return h("span", { class: "bundle", "aria-hidden": "true" },
+    list.slice(0, 3).map((t) => art(t.id, t.tag, "", "48px")));
+}
+
+function digestItem(href, image, title, detail) {
+  return h("a", { href }, image, h("span", null, h("strong", null, title), h("small", null, detail)), icon("chevron"));
+}
+
+function matches(run, outcome) {
+  return run?.scores?.filter((s) => !s.effect?.dry_run && s.effect?.outcome === outcome) || [];
+}
+
+function digest(v, seasons, c) {
+  const links = [];
+  const p = v.posters;
+  const recent = v.recent || [];
+  const today = p.changed_today;
+  if (p.enabled) links.push(digestItem(recent.length ? "#/home/changed" : "#/wall", prints(recent, "wall"),
+    today ? plural(today, "poster", "posters") + " changed" : plural(p.changed, "new poster", "new posters") + " on display",
+    recent.length ? [stamp(recent[0].at, "when"), " · Compare artwork"] : "Open the wall"));
+  const active = seasons?.seasons.find((s) => s.active);
+  const review = c?.enabled && c.classify_enabled ? c.history?.runs.find((r) => !r.dry_run && r.scores.length) : null;
+  const additions = matches(review, "added").filter((s) => s.key === active?.key);
+  if (active || review) {
+    const cover = active?.collection;
+    links.push(digestItem(review ? "#/curator/matches" : "#/collections",
+      cover?.members?.length ? collage(cover.members, active.name, "stamp-cover") : prints(null, "collections"),
+      additions.length ? nf.format(additions.length) + " added to " + active.name : active?.name || "Season matches",
+      review ? "Review " + plural(review.scores.length, "curator score", "curator scores") : seasonState(active)));
+  } else if (seasons?.enabled) {
+    links.push(digestItem("#/collections", prints(null, "calendar"), "Season calendar", "See upcoming windows"));
+  }
+  if (c?.enabled && c.shelves_enabled) {
+    const members = c.shelves.flatMap((s) => s.members || []);
+    links.push(digestItem("#/curator/shelves", prints(members, "curator"), plural(c.shelves.length, "weekly shelf", "weekly shelves"),
+      [members.length ? plural(members.length, "title", "titles") + " · " : "", "See what changed"]));
+  } else if (c?.enabled && c.classify_enabled && !review) {
+    links.push(digestItem("#/curator", prints(null, "curator"), "Curator", "See classification progress"));
+  }
+  if (links.length < 3) links.push(digestItem("#/activity", prints(null, "activity"), "Activity", "Inspect recent runs"));
+  return h("section", { class: "digest wide", "aria-label": "Library changes" }, links);
+}
+
+function homeView(d) {
+  const v = d.overview.v;
+  document.title = "Window · vetrina";
+  if (!v) return [failed("ov", "The overview", d.overview, "wide")];
+  const date = fmt({ weekday: "long", day: "numeric", month: "long" }).format(new Date(v.now));
+  const c = d.curator.v;
+  const s = d.seasons.v;
+  return [
+    section("greeting", date, () => heading("Today in your library", h("span", { class: "date" }, icon("calendar"), date))),
+    jellyfinBanner(v.jellyfin),
+    section("digest", [v.recent, v.posters, date, s, c], () => digest(v, s, c)),
+    nextSection(v),
+    generationSection(v),
+    changedSection(v),
+    forecastSection(v),
+    sourcesSection(v),
+    runsSection(d.activity, v),
+    block("library", [v.posters], "", "Library", () => v.posters.titles == null ? "Offline" : plural(v.posters.titles, "title", "titles"), () => {
+      const p = v.posters;
+      return h("div", null, h("div", { class: "states" }, Object.entries(STATES).map(([key, text]) =>
+        h("a", { href: "#/wall?state=" + key }, h("strong", null, nf.format(p[key])), text))),
+      note(plural(p.originals.count, "original saved", "originals saved") + " · " + megabytes(p.originals.bytes)),
+      note(plural(p.max_per_run, "title", "titles") + " per run · " + p.cooldown_days + " days between changes"));
+    }),
+  ];
+}
+
+function collectionGrid(items, weekly) {
+  return h("div", { class: "collectiongrid" }, items.map((item) => {
+    const c = weekly ? item : item.collection;
+    const href = weekly ? "#/shelf/" + item.id : "#/season/" + encodeURIComponent(item.key);
+    return h("a", { href }, c ? cover(c, item.name) : prints(null, "calendar"),
+      h("span", null, h("small", null, weekly ? ["Weekly shelf · ", stamp(item.created_at, "when")] : seasonState(item)),
+        h("strong", null, item.name), blurb(c?.overview),
+        h("small", null, c ? (c.members ? plural(c.members.length, "title", "titles") : "Roster unavailable") : item.window || "No window")),
+      icon("chevron"));
+  }));
+}
+
+function collectionsView(d) {
+  document.title = "Collections · vetrina";
+  const c = d.curator.v;
+  const s = d.seasons.v;
+  const active = s?.seasons.filter((x) => x.active || x.collection);
+  return [
+    section("collections", null, () => heading("Collections")),
+    jellyfinBanner(s?.jellyfin || c?.jellyfin),
+    active?.length && block("active", active, "wide", "Seasonal collections", null, () => collectionGrid(active, false)),
+    c?.enabled && c.shelves_enabled && block("weekly", c.shelves, "wide", "This week’s shelves", null,
+      () => c.shelves.length ? collectionGrid(c.shelves, true) : blank("No shelves on display yet."),
+      () => textLink("#/curator/shelves", "Shelf history")),
+    d.curator.e && failed("curator", "Shelves", d.curator, "wide"),
+    { ...seasonsSection(d.seasons), key: "calendar" },
+  ];
+}
+
+const OUTCOMES = { added: "Added", removed: "Removed", already_in: "Already in", outside: "Outside",
+  below_minimum: "Too few titles", unconfirmed: "Unconfirmed", failed: "Write failed", deferred: "Deferred" };
+
+function scoreResult(s, review) {
+  const e = s.effect;
+  if (review.dry_run) return ["Preview", "Scores were not published"];
+  if (!e && review.current && s.active) return ["Awaiting sync", "No confirmed outcome yet"];
+  if (!e && review.current && s.active === false) return ["Inactive", "Outside the active window"];
+  if (!e) return ["No sync recorded", "No confirmed outcome for this review"];
+  const rules = e.rules;
+  const sources = [rules.named && "Name", rules.tag && "Tag", rules.list && "MDBList",
+    rules.score && "Score ≥ " + pf.format(e.threshold)].filter(Boolean);
+  const reason = rules.excluded ? "Excluded by name" + (sources.length ? " · " + sources.join(" + ") : "") :
+    sources.join(" + ") || (s.after == null ? "Match cleared" : "Below " + pf.format(e.threshold));
+  let outcome = OUTCOMES[e.outcome] || "Unconfirmed";
+  if (e.outcome === "outside") outcome = rules.excluded ? "Excluded" : "Outside";
+  return [e.dry_run ? "Preview · " + outcome : outcome, reason];
+}
+
+function decisionTable(review, seasons, detail = false) {
+  const results = h("div", { class: "decisions" });
+  const filters = h("div", { class: "chips" });
+  const names = new Map((seasons || []).map((s) => [s.key, s.name]));
+  const rows = review.scores.map((s) => {
+    const e = s.effect;
+    const [outcome, reason] = scoreResult({ ...s, active: seasons?.find((x) => x.key === s.key)?.active }, review);
+    const changed = !e?.dry_run && ["added", "removed"].includes(e?.outcome);
+    const href = detail ? "#/season/" + encodeURIComponent(s.key) : "#/title/" + s.item;
+    const name = names.get(s.key) || s.key;
+    const row = h("a", { class: "decision", href },
+      h("span", { class: "dtitle" }, !detail && art(s.item, s.tag, "", "42px"),
+        h("span", null, h("strong", null, detail ? name : s.name), !detail && h("small", null, name))),
+      h("span", { class: "score" }, s.before == null ? "New" : pf.format(s.before), icon("arrow"),
+        h("strong", null, s.after == null ? "Cleared" : pf.format(s.after))),
+      h("span", null, h("b", { class: "effect " + (changed ? "confirmed" : e?.rules.excluded || e?.outcome === "failed" ? "flagged" : "") }, outcome),
+        e && h("small", null, stamp(e.at, "when"))),
+      h("span", { class: "why" }, reason), icon("chevron"));
+    return { row, changed };
+  });
+  const title = h("div", { class: "decision cap" }, ["Title", "Season score", "Jellyfin outcome", "Matching rules"].map((x) => h("span", null, x)));
+  if (detail) title.firstChild.textContent = "Season";
+  results.append(title, ...rows.map((entry) => entry.row));
+  const count = rows.filter((entry) => entry.changed).length;
+  if (count && count < rows.length) {
+    for (const [label, test, n] of [["All", () => true, rows.length], ["Changed", (r) => r.changed, count], ["Other", (r) => !r.changed, rows.length - count]]) {
+      const b = button(label + " " + n, () => {
+        for (const child of filters.children) child.setAttribute("aria-pressed", String(child === b));
+        for (const entry of rows) entry.row.hidden = !test(entry);
+      }, "fchip");
+      b.setAttribute("aria-pressed", String(label === "All"));
+      filters.append(b);
+    }
+  }
+  return h("div", null, h("div", { class: "reviewhead" },
+    h("span", null, review.dry_run ? "Preview · " : "", stamp(review.at, "when"), " · ", review.model,
+      " · ", nf.format(review.evaluated), " evaluated", review.pending ? " · " + review.pending + " pending" : ""),
+    filters), rows.length ? results : note(review.evaluated ? "No season matches reported." : "No new scores in this run."),
+    review.cut ? note(review.cut + " entries omitted from this run.", "warnnote") : null,
+    review.errors ? textLink("#/activity?errors=1&job=curator.classify", "Inspect batch errors") : null);
+}
+
+function titleDecisions(t) {
+  const runs = t.decisions?.runs;
+  if (!runs?.length) return null;
+  return block("timeline", runs, "wide", "Curator history", null,
+    () => runs.map((r) => decisionTable(r, t.seasons, true)), () => textLink("#/curator/matches", "All reviews"));
+}
+
+function shelfHistory(c, runs) {
+  return runs.map((r) => block("shelf-" + r.at, r, "wide", (r.dry_run ? "Preview · " : "") + when(Date.parse(r.at)),
+    () => r.cut ? r.cut + " entries omitted" : "", () => h("div", { class: "lineups" }, r.shelves.map((s) =>
+      h("div", null, h("small", null, s.retired ? "Retired" : "Created", " · ", s.model || "Model unrecorded"),
+        h("h3", null, s.name), blurb(s.blurb),
+        s.titles ? details("lineup-" + r.at + s.id + s.name, plural(s.titles.length, "original pick", "original picks"),
+          h("div", { class: "picks" }, s.titles.map((t) => h("a", { href: "#/title/" + t.id }, art(t.id, t.tag, "", "42px"), label(t))))) : note("Original lineup unavailable."),
+        c.shelves.some((x) => x.id === s.id) && textLink("#/shelf/" + s.id, "Open shelf"))))));
+}
+
+function curatorView(d, route) {
+  document.title = "Curator · vetrina";
+  const c = d.curator.v;
+  if (!c) return [failed("curator", "Curator", d.curator, "wide")];
+  if (!c.enabled || !(c.classify_enabled || c.shelves_enabled)) return missing();
+  const weekly = c.shelves_enabled && (route.arg === "shelves" || !c.classify_enabled);
+  const tab = weekly ? "shelves" : "matches";
+  const history = c.history;
+  const runs = history.runs.filter((r) => r.job === (weekly ? "curator.shelves" : "curator.classify"));
+  const job = d.overview.v?.jobs.find((j) => j.name === (weekly ? "curator.shelves" : "curator.classify"));
+  const next = job?.next_run ? ["Next run ", stamp(job.next_run, "when")] : "No run scheduled";
+  const out = [section("curator", [tab, c.model, c.classify_enabled, c.shelves_enabled], () =>
+    h("div", { class: "wide" }, heading("Curator", h("span", { class: "chip" }, icon("curator"), c.model || "No model selected")),
+      h("nav", { class: "tabs", "aria-label": "Curator" }, c.classify_enabled && h("a", { href: "#/curator/matches", "aria-current": !weekly && "page" }, "Season matches"),
+        c.shelves_enabled && h("a", { href: "#/curator/shelves", "aria-current": weekly && "page" }, "Weekly shelves")))), jellyfinBanner(c.jellyfin)];
+  if (job?.last_run?.errors) out.push(block("batch-err", job, "wide warnbox", "The last run had errors", null,
+    () => textLink("#/activity?errors=1&job=" + job.name, "Inspect the run")));
+  if (weekly) {
+    out.push(block("current", [c.shelves, job], "wide", "On display", () => next, () => c.shelves.length ?
+      collectionGrid(c.shelves, true) : blank("No weekly shelves yet.")));
+    out.push(...shelfHistory(c, runs));
+    if (c.past.length) out.push(block("past", c.past, "wide", "Earlier shelves", null, () => note(c.past.slice().reverse().join(" · "))));
+  } else {
+    const k = c.classification;
+    const seasons = d.seasons.v?.seasons;
+    const latest = runs.find((r) => r.scores.length && !r.dry_run) || runs[0];
+    const added = matches(latest, "added").length;
+    const removed = matches(latest, "removed").length;
+    const season = latest && new Set(latest.scores.map((s) => s.key)).size === 1 ?
+      seasons?.find((s) => s.key === latest.scores[0]?.key) : null;
+    const roster = season?.collection?.members;
+    out.push(section("review-summary", [latest, k, job, season, c.threshold], () =>
+      h("section", { class: "wide review-summary" },
+        roster?.length ? collage(roster, season.name, "stamp-cover") : prints(null, "curator"),
+        h("div", null, h("small", null, latest ? [latest.dry_run ? "Preview · " : "Review · ", stamp(latest.at, "when")] : "Season matches"),
+          h("h2", null, added || removed ? [added && (season ? plural(added, "title joined ", "titles joined ") + season.name : added + " added"), removed && removed + " removed"].filter(Boolean).join(" · ") :
+            latest ? plural(latest.scores.length, "recorded score", "recorded scores") : "No recorded reviews yet"),
+          h("p", null, k?.titles != null ? [nf.format(k.classified), " of ", plural(k.titles, "title", "titles"), " classified · ", k.pending, " pending"] : "Coverage unavailable",
+            " · Current cutoff ", pf.format(c.threshold)),
+          season ? textLink("#/season/" + encodeURIComponent(season.key), "View " + season.name) : textLink("#/collections", "View collections")),
+        h("div", { class: "review-times" }, k && h("span", null, "Published ", stamp(k.generated_at, "when")),
+          h("span", null, next), textLink("#/activity?job=curator.classify", "Classification runs")))));
+    for (const r of runs) out.push(section("review-" + r.at, [r, seasons], () =>
+      h("section", { class: "wide review" }, r === latest ? decisionTable(r, seasons) :
+        details("review-" + r.at, [stamp(r.at, "when"), " · ", plural(r.scores.length, "score", "scores"), r.dry_run ? " · Preview" : ""], decisionTable(r, seasons)))));
+  }
+  if (history.expired && history.offset + history.limit >= history.total) {
+    out.push(section("retention", tab, () => h("div", { class: "wide" },
+      note("Older review details have expired. Run summaries and errors are still available in Activity."),
+      textLink("#/activity?job=" + (weekly ? "curator.shelves" : "curator.classify"), "View activity"))));
+  }
+  if (history.total > history.limit) out.push(section("pages", [history.total, history.offset, tab], () =>
+    h("nav", { class: "wide pages" }, history.offset > 0 && textLink("#/curator/" + tab + "?offset=" + Math.max(0, history.offset - history.limit), "Newer"),
+      history.offset + 1 + "–" + Math.min(history.offset + history.limit, history.total) + " of " + history.total + " runs",
+      history.offset + history.limit < history.total && textLink("#/curator/" + tab + "?offset=" + (history.offset + history.limit), "Older"))));
+  return out;
+}
+
+let searching = false;
+function findTitle() {
+  const box = document.getElementById("q");
+  if (box) return box.focus();
+  searching = true;
+  location.hash = "#/wall";
+}
+
+function healthSheet(event) {
+  sheet.opener = event.currentTarget;
+  const v = overview?.v;
+  showSheet("health", [
+    h("h2", { id: "sheet-t" }, "Server status"),
+    h("p", { id: "sheet-d" }, v ? [v.jellyfin.reachable ? "Jellyfin " + (v.jellyfin.version || "") : "Jellyfin offline",
+      " · ", v.dry_run ? "Dry run" : v.actions ? "Actions enabled" : "Read-only",
+      " · ", v.heartbeat_secs == null ? "No heartbeat" : "Heartbeat " + span(v.heartbeat_secs) + " ago"] : "Awaiting server data"),
+    v && scheduleSection(v).build(),
+    h("div", { class: "acts" }, button("Close", closeSheet, "ghost")),
+  ]);
+}
+
+function editPriority(opener, v) {
+  sheet.opener = opener;
+  sheet.act = "priority";
+  const p = v.posters;
+  const names = p.providers.slice();
+  const fallback = (a, b) => (v.mix.pools.providers[b] || 0) - (v.mix.pools.providers[a] || 0);
+  names.sort((a, b) => {
+    const rank = (name) => {
+      const i = p.provider_priority.indexOf(name);
+      return i < 0 ? Infinity : i;
+    };
+    return rank(a) - rank(b) || fallback(a, b);
+  });
+  const order = h("ol", { class: "order" });
+  const result = h("p", { class: "note", "aria-live": "polite" });
+  const summary = h("p", { class: "note" });
+  let reset = false;
+  function paintOrder() {
+    order.replaceChildren(...names.map((name, i) => {
+      const move = (delta) => {
+        const to = i + delta;
+        reset = false;
+        names.splice(to, 0, ...names.splice(i, 1));
+        paintOrder();
+        order.children[to].querySelector(delta < 0 && to > 0 || to === names.length - 1 ? ".up" : ".down").focus();
+      };
+      const control = (delta) => h("button", { type: "button", class: delta < 0 ? "up" : "down",
+        "aria-label": "Move " + provider(name) + (delta === -1 ? " up" : " down"),
+        disabled: i + delta < 0 || i + delta >= names.length, on: { click: () => move(delta) } }, icon("chevron"));
+      const n = v.mix.pools.providers[name] || 0;
+      return h("li", null, h("span", { class: "rank" }, i + 1), h("i", { class: PROVIDERS[name]?.[1] || "sx" }),
+        h("span", null, h("strong", null, provider(name)), h("small", null, n ? plural(n, "pool poster", "pool posters") : "No cached posters")),
+        control(-1), control(1));
+    }));
+    const first = reset ? p.provider_defaults : names;
+    result.textContent = (reset ? "Configured order · " : "") + (first.length ? first.map(provider).join(" → ") : "Largest source first");
+    summary.textContent = "Sources take turns within each language. Your order also breaks ties between look-alikes of equal quality and language.";
+  }
+  paintOrder();
+  const defaults = button("Restore configured order", () => {
+    reset = true;
+    const rank = (name) => {
+      const i = p.provider_defaults.findIndex((x) => x.toLowerCase() === name.toLowerCase());
+      return i < 0 ? Infinity : i;
+    };
+    names.sort((a, b) => rank(a) - rank(b) || fallback(a, b));
+    paintOrder();
+  }, "reset");
+  showSheet("priority", [
+    h("h2", { id: "sheet-t" }, "Poster priority"),
+    h("p", { id: "sheet-d" }, "Choose which source gets first pick. Languages stay in order · " + p.languages.map(language).join(", ")),
+    order, result, summary, defaults,
+    note("Saving marks existing pools for rebuild. Posters on display stay in place until their usual rotation."),
+    sheetAsk("Save priority", async () => {
+      try {
+        await post("api/priority", { previous: p.provider_priority, priority: reset ? null : names });
+        if (sheet.mode === "priority") closeSheet();
+        await render(false);
+        say("Poster priority saved.");
+      } catch (e) { return e.message || refusal(e); }
+    }),
+  ]);
+}
+
+function generationSection(v) {
+  const config = v.generation;
+  if (!config?.setting) return null;
+  return block("generation", config, "wide studio", "AI poster creation", null, () => {
+    const error = h("p", { class: "serr", role: "alert" });
+    const toggle = button([h("span"), config.enabled ? "On" : "Off"], async () => {
+      toggle.disabled = true;
+      error.replaceChildren();
+      try {
+        const saved = await post("api/generation", { setting: config.setting, enabled: !config.enabled });
+        if (overview?.v?.generation?.setting === config.setting) overview.v.generation = saved;
+        repaint();
+        main.querySelector('[data-act="generation"]')?.focus({ preventScroll: true });
+        say(saved.enabled ? "Automatic poster creation enabled" : "Automatic poster creation disabled");
+      } catch (e) {
+        toggle.disabled = false;
+        error.textContent = e.message || "Could not save this setting. Refresh to check the current status.";
+      }
+    }, "switch");
+    toggle.disabled = Boolean(config.budget_low && !config.enabled);
+    toggle.dataset.act = "generation";
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-label", "AI poster creation");
+    toggle.setAttribute("aria-checked", String(config.enabled));
+    toggle.setAttribute("aria-describedby", "generation-info");
+    return h("div", { class: "auto-print" }, h("div", { id: "generation-info" },
+      h("strong", null, config.budget_low ? "Generation paused. Set curator.max_requests to at least 2." : "Create up to one poster per scheduled run."),
+      h("p", { class: "sub" }, "For a due movie or series, ", config.model, " uses its title, year, genres and synopsis to direct ", config.image_model, "."),
+      h("p", { class: "sub" }, "Posters join rotation automatically. Each one uses a chat request and an image request to ", config.host, ", which may incur charges."), error), toggle);
+  });
+}
+
+function withdrawSheet(opener, id, name, key) {
+  sheet.opener = opener;
+  sheet.act = "withdraw";
+  showSheet("withdraw", [
+    h("h2", { id: "sheet-t" }, "Withdraw this poster?"),
+    h("p", { id: "sheet-d" }, "This removes the generated poster from the pool for ", name,
+      " and stops future generation for this title. The poster on display stays in place."),
+    sheetAsk("Withdraw", async () => {
+      try {
+        const result = await post("api/titles/" + id + "/withdraw", { key });
+        if (sheet.mode === "withdraw") closeSheet();
+        if (result.warning) poolNotes.set(id, { ok: false, text: result.warning });
+        else poolNotes.delete(id);
+        await render(false);
+        say(result.warning || "Generated poster withdrawn.");
+      } catch (e) { return e.message || refusal(e); }
+    }),
+  ]);
+}
+
+for (const a of document.querySelectorAll("nav.views a")) a.prepend(icon(a.dataset.nav));
+document.getElementById("health").addEventListener("click", healthSheet);
+document.getElementById("find").append(icon("search"));
+document.getElementById("find").addEventListener("click", findTitle);
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey || document.querySelector("dialog[open]") || event.target.matches("input,textarea,select")) return;
+  event.preventDefault();
+  findTitle();
+});
+
 const VIEWS = {
   home: { nav: "home", paths: () => ({ seasons: "api/seasons", curator: "api/curator", activity: "api/activity?limit=5" }), render: homeView },
   wall: { nav: "wall", paths: () => ({ titles: "api/titles" }), render: wallView },
   title: { nav: "wall", paths: (r) => ({ title: "api/titles/" + encodeURIComponent(r.arg) }), render: titleView },
-  season: { nav: "home", paths: () => ({ seasons: "api/seasons" }), render: seasonView },
-  shelf: { nav: "home", paths: () => ({ curator: "api/curator" }), render: shelfView },
+  collections: { nav: "collections", paths: () => ({ seasons: "api/seasons", curator: "api/curator" }), render: collectionsView },
+  curator: { nav: "curator", paths: (r) => ({ seasons: "api/seasons", curator: "api/curator?offset=" + (Number(r.q.get("offset")) || 0) +
+    (r.arg === "shelves" ? "&job=curator.shelves" : r.arg === "matches" ? "&job=curator.classify" : "") }), render: curatorView },
+  season: { nav: "collections", paths: () => ({ seasons: "api/seasons" }), render: seasonView },
+  shelf: { nav: "collections", paths: () => ({ curator: "api/curator" }), render: shelfView },
   activity: { nav: "activity", paths: (r) => ({ activity: "api/activity?" + activityQuery(r.q) }), render: activityView },
 };
 
@@ -1767,10 +2206,18 @@ async function render(fresh) {
     paint(main, view.render(d, r));
     lastPaint = { view, d, r };
   }
+  if (r.name === "wall" && searching) {
+    searching = false;
+    document.getElementById("q")?.focus();
+    return;
+  }
   if (fresh) {
     const y = history.state && history.state.y;
     if (y && r.name === "wall") while (document.documentElement.scrollHeight < y + innerHeight && wallMore());
     scrollTo(0, y || 0);
+    if (y == null && r.name === "home" && r.arg === "changed") {
+      main.querySelector(".latest")?.scrollIntoView();
+    }
     if (navigations > 0) {
       const target = main.querySelector("h1") || main;
       target.focus({ preventScroll: true });
@@ -1779,6 +2226,10 @@ async function render(fresh) {
 }
 
 function routeChanged() {
+  document.getElementById("viewer")?.close();
+  if (history.state?.vetrinaBack == null) {
+    history.replaceState({ ...history.state, vetrinaBack: navigations > 0 }, "");
+  }
   const r = parseRoute();
   const key = r.name + "/" + r.arg;
   if (key === lastRoute && r.name === "wall" && wall) {
@@ -1788,6 +2239,7 @@ function routeChanged() {
     wallUpdate(false);
     return;
   }
+  if (sheet.el?.open) closeSheet();
   const fresh = key !== lastRoute;
   if (fresh) poolNotes.clear();
   if (r.name === "activity" && (fresh || r.q.toString() !== activityFilter)) runLimit = 20;

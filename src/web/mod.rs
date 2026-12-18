@@ -2,6 +2,7 @@ mod actions;
 mod api;
 mod data;
 mod images;
+mod studio;
 #[cfg(test)]
 mod tests;
 
@@ -32,7 +33,7 @@ use tracing::{debug, info};
 
 use crate::app::App;
 use crate::config::HttpConfig;
-use crate::http::{Http, tls_config};
+use crate::http::Http;
 use crate::jellyfin::Settings;
 use crate::model::ItemId;
 use crate::posters::store::fnv;
@@ -168,15 +169,7 @@ impl Web {
             retries: 0,
         })?);
         let work = app.redacting(Http::new(&config.http)?);
-        let remote = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls_config()?)
-            .user_agent(format!("vetrina/{}", crate::VERSION))
-            .timeout(Duration::from_secs(UPSTREAM_TIMEOUT_SECS))
-            .connect_timeout(Duration::from_secs(UPSTREAM_CONNECT_SECS))
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(4)
-            .build()?;
+        let remote = crate::remote::client()?;
         let jobs = app
             .jobs()
             .iter()
@@ -234,11 +227,26 @@ impl Web {
         let segments: Vec<&str> = path.split('/').skip(1).collect();
         match segments.as_slice() {
             [""] => Ok(asset(INDEX_HTML, "text/html; charset=utf-8", headers)),
+            ["logo-light.svg"] => Ok(asset(
+                include_bytes!("assets/logo-light.svg"),
+                "image/svg+xml",
+                headers,
+            )),
+            ["logo-dark.svg"] => Ok(asset(
+                include_bytes!("assets/logo-dark.svg"),
+                "image/svg+xml",
+                headers,
+            )),
+            ["favicon.svg"] => Ok(asset(
+                include_bytes!("assets/favicon.svg"),
+                "image/svg+xml",
+                headers,
+            )),
             ["app.css"] => Ok(asset(APP_CSS, "text/css; charset=utf-8", headers)),
             ["app.js"] => Ok(asset(APP_JS, "text/javascript; charset=utf-8", headers)),
             ["api", "overview"] => api::overview(self).await.map(json),
             ["api", "seasons"] => api::seasons(self).await.map(json),
-            ["api", "curator"] => api::curator(self).await.map(json),
+            ["api", "curator"] => api::curator(self, query).await.map(json),
             ["api", "activity"] => api::activity(self, query).await.map(json),
             ["api", "titles"] => api::titles(self).await.map(json),
             ["api", "titles", id] => api::title(self, item_id(id)?).await.map(json),
@@ -257,11 +265,14 @@ impl Web {
             return Ok(Arc::clone(current));
         }
         let state = self.state.clone();
-        let fingerprint = crate::posters::rules(&self.config.posters).fingerprint();
-        let loaded =
-            tokio::task::spawn_blocking(move || Snapshot::load(&state, stamp, &fingerprint))
-                .await
-                .map_err(|_| Fault::Unavailable("vetrina is shutting down".into()))?;
+        let rules = crate::posters::effective(&self.config.posters, &state)
+            .map_err(|e| Fault::State(e.to_string()))?;
+        let fingerprint = crate::posters::rules(&rules).fingerprint();
+        let loaded = tokio::task::spawn_blocking(move || {
+            Snapshot::load(&state, stamp, &fingerprint, rules.provider_priority)
+        })
+        .await
+        .map_err(|_| Fault::Unavailable("vetrina is shutting down".into()))?;
         let loaded = Arc::new(loaded);
         *held = Some(Arc::clone(&loaded));
         Ok(loaded)

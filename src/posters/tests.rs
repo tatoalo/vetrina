@@ -5,8 +5,9 @@ use bytes::Bytes;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
-use super::plan::{Calendar, Outlook, plan, spread};
-use super::pool::{Pool, Rules};
+use super::plan::{Calendar, Outlook, choose, plan, spread};
+use super::pool::{Pool, Poster, Ranking, Rules, Shown, Sorting};
+use super::print::{Print, painted};
 use super::store::{Content, Entry, Rotation, Store};
 use super::{Title, likeness, restore, rotate};
 use crate::config::{Config, HttpConfig};
@@ -39,11 +40,23 @@ fn candidate(
     }
 }
 
+fn build(candidates: Vec<RemoteImage>, rules: Rules<'_>) -> Pool {
+    let ranking = Ranking::of(candidates, rules);
+    let mut sorting = Sorting::new(&ranking);
+    for poster in ranking.posters {
+        if sorting.wants(&poster) {
+            sorting.offer(poster, None);
+        }
+    }
+    sorting.finish(Timestamp::UNIX_EPOCH, None)
+}
+
 #[test]
 fn pools_filter_and_rank_candidates_and_rotate_past_jellyfins_pick() {
     let languages = ["en".to_owned(), String::new()];
     let rules = Rules {
         languages: &languages,
+        priority: &[],
         min_width: 600,
         size: 6,
     };
@@ -63,29 +76,37 @@ fn pools_filter_and_rank_candidates_and_rotate_past_jellyfins_pick() {
         candidate("liked", Some("en"), (1000, 1500), (5.25, 20)),
         candidate("unrated", None, (1000, 1500), (0.0, 0)),
     ];
-    let pool = Pool::build(candidates, rules, Timestamp::UNIX_EPOCH);
+    let pool = build(candidates, rules);
     let urls: Vec<&str> = pool.posters.iter().map(|p| p.url.as_str()).collect();
     assert_eq!(
         urls,
         ["liked", "popular", "textless", "pick", "tie-b", "tie-a"]
     );
     assert_eq!(pool.jellyfin_pick, Some(3));
-    assert_eq!(pool.next(None).map(|p| p.url.as_str()), Some("tie-b"));
     assert_eq!(
-        pool.next(Some("tie-a")).map(|p| p.url.as_str()),
+        pool.choose(None, None).map(|p| p.url.as_str()),
+        Some("tie-b")
+    );
+    assert_eq!(
+        pool.choose(Some("tie-a"), None).map(|p| p.url.as_str()),
         Some("liked")
     );
     assert_eq!(
-        pool.next(Some("gone")).map(|p| p.url.as_str()),
+        pool.choose(Some("gone"), None).map(|p| p.url.as_str()),
         Some("liked")
     );
 
-    let lonely = Pool::build(
+    let lonely = build(
         vec![candidate("only", Some("en"), (1000, 1500), (1.0, 1))],
         rules,
-        Timestamp::UNIX_EPOCH,
     );
-    assert_eq!(lonely.next(None), None);
+    assert_eq!(lonely.choose(None, None), None);
+    assert_eq!(lonely.choose(Some("only"), None), None);
+    let withdrawn = Some("vetrina:withdrawn");
+    assert_eq!(
+        lonely.choose(withdrawn, None).map(|p| p.url.as_str()),
+        Some("only")
+    );
 }
 
 #[test]
@@ -93,6 +114,7 @@ fn pools_mix_providers_in_turns_and_share_the_first_two_languages_three_to_one()
     let languages = ["en".to_owned(), String::new(), "it".to_owned()];
     let rules = Rules {
         languages: &languages,
+        priority: &[],
         min_width: 600,
         size: 10,
     };
@@ -122,7 +144,7 @@ fn pools_mix_providers_in_turns_and_share_the_first_two_languages_three_to_one()
         image("tl-fanart-2", "", "Fanart", Some(2.0), None),
         image("it-tmdb-2", "it", "TheMovieDb", Some(6.0), Some(4)),
     ];
-    let pool = Pool::build(candidates, rules, Timestamp::UNIX_EPOCH);
+    let pool = build(candidates, rules);
     let urls: Vec<&str> = pool.posters.iter().map(|p| p.url.as_str()).collect();
     assert_eq!(
         urls,
@@ -138,6 +160,201 @@ fn pools_mix_providers_in_turns_and_share_the_first_two_languages_three_to_one()
             "it-tmdb-1",
             "it-tvdb-big",
         ]
+    );
+}
+
+fn art(seed: u64) -> Print {
+    Print::of_rgb(200, 300, &painted(seed, 200, 300)).expect("print")
+}
+
+#[test]
+fn look_alikes_keep_the_largest_poster_and_the_rest_go_aside() {
+    let languages = ["en".to_owned()];
+    let rules = Rules {
+        languages: &languages,
+        priority: &[],
+        min_width: 600,
+        size: 2,
+    };
+    let candidates = vec![
+        candidate("small-a", Some("en"), (1000, 1500), (9.0, 100)),
+        candidate("other-b", Some("en"), (1000, 1500), (8.0, 100)),
+        candidate("large-a", Some("en"), (2000, 3000), (7.0, 100)),
+        candidate("other-c", Some("en"), (1000, 1500), (6.0, 100)),
+        candidate("tie-a", Some("en"), (2000, 3000), (5.0, 100)),
+        candidate("large-c", Some("en"), (2000, 3000), (4.0, 100)),
+    ];
+    let prints = [
+        ("small-a", 1),
+        ("other-b", 2),
+        ("large-a", 1),
+        ("other-c", 3),
+        ("tie-a", 1),
+        ("large-c", 3),
+    ];
+    let ranking = Ranking::of(candidates, rules);
+    let mut sorting = Sorting::new(&ranking);
+    let mut examined = Vec::new();
+    for poster in ranking.posters {
+        if sorting.wants(&poster) {
+            let seed = prints
+                .iter()
+                .find(|(url, _)| *url == poster.url)
+                .expect("seed")
+                .1;
+            examined.push(poster.url.clone());
+            sorting.offer(poster, Some(art(seed)));
+        }
+    }
+    let pool = sorting.finish(Timestamp::UNIX_EPOCH, None);
+    assert_eq!(
+        examined,
+        ["small-a", "other-b", "large-a", "tie-a", "large-c"]
+    );
+    let kept: Vec<&str> = pool.posters.iter().map(|p| p.url.as_str()).collect();
+    assert_eq!(kept, ["large-a", "other-b"]);
+    let aside: Vec<(&str, &str)> = pool
+        .aside
+        .iter()
+        .map(|aside| (aside.poster.url.as_str(), aside.alike.as_str()))
+        .collect();
+    assert_eq!(aside, [("small-a", "large-a"), ("tie-a", "large-a")]);
+    assert!(pool.aside.iter().all(|aside| Print::alike(aside.distance)));
+    assert_eq!(pool.jellyfin_pick, Some(0));
+    assert_eq!(pool.examined, 5);
+}
+
+#[test]
+fn the_preferred_provider_wins_an_equal_copy_even_on_a_later_turn() {
+    let rules = Rules {
+        languages: &["en".into()],
+        priority: &["TheMovieDb".into(), "Fanart".into()],
+        min_width: 600,
+        size: 2,
+    };
+    let mut fanart = candidate("fan", Some("en"), (1000, 1500), (8.0, 10));
+    fanart.provider = Some("Fanart".into());
+    let ranking = Ranking::of(
+        vec![
+            candidate("first", Some("en"), (1000, 1500), (9.0, 10)),
+            candidate("tmdb", Some("en"), (1000, 1500), (7.0, 10)),
+            fanart,
+        ],
+        rules,
+    );
+    let mut sorting = Sorting::new(&ranking);
+    for poster in ranking.posters {
+        assert!(sorting.wants(&poster));
+        let seed = if poster.url == "first" { 1 } else { 2 };
+        sorting.offer(poster, Some(art(seed)));
+    }
+    let pool = sorting.finish(Timestamp::UNIX_EPOCH, None);
+    assert_eq!(pool.aside[0].poster.url, "fan");
+    assert_eq!(pool.aside[0].alike, "tmdb");
+    assert_eq!(pool.choose(None, None).unwrap().url, "tmdb");
+    assert_eq!(
+        pool.choose(None, pool.print_of("fan")).unwrap().url,
+        "first"
+    );
+}
+
+#[test]
+fn a_wide_poster_wins_its_look_alikes_and_then_the_language_order() {
+    let languages = ["en".to_owned(), "it".to_owned()];
+    let rules = Rules {
+        languages: &languages,
+        priority: &[],
+        min_width: 600,
+        size: 2,
+    };
+    let candidates = vec![
+        candidate("it-a", Some("it"), (2000, 3000), (9.0, 100)),
+        candidate("en-a", Some("en"), (1000, 1500), (1.0, 100)),
+        candidate("narrow-en-b", Some("en"), (800, 1200), (9.0, 100)),
+        candidate("it-b", Some("it"), (1000, 1500), (8.0, 100)),
+    ];
+    let ranking = Ranking::of(candidates, rules);
+    let mut sorting = Sorting::new(&ranking);
+    for poster in ranking.posters {
+        let seed = if poster.url.ends_with('a') { 1 } else { 2 };
+        assert!(sorting.wants(&poster));
+        sorting.offer(poster, Some(art(seed)));
+    }
+    let pool = sorting.finish(Timestamp::UNIX_EPOCH, None);
+    let kept: Vec<&str> = pool.posters.iter().map(|p| p.url.as_str()).collect();
+    assert_eq!(kept, ["it-b", "en-a"]);
+    let aside: Vec<(&str, &str)> = pool
+        .aside
+        .iter()
+        .map(|aside| (aside.poster.url.as_str(), aside.alike.as_str()))
+        .collect();
+    assert_eq!(aside, [("it-a", "en-a"), ("narrow-en-b", "it-b")]);
+    assert!(pool.aside.iter().all(|aside| aside.poster.print.is_none()));
+    assert_eq!(pool.jellyfin_pick, Some(1));
+    assert_eq!(pool.print_of("it-a"), pool.print_of("en-a"));
+}
+
+#[test]
+fn the_next_poster_passes_over_one_that_looks_like_the_one_on_display() {
+    let languages = ["en".to_owned()];
+    let rules = Rules {
+        languages: &languages,
+        priority: &[],
+        min_width: 600,
+        size: 3,
+    };
+    let candidates = vec![
+        candidate("a", Some("en"), (1000, 1500), (9.0, 100)),
+        candidate("b", Some("en"), (1000, 1500), (8.0, 100)),
+        candidate("c", Some("en"), (1000, 1500), (7.0, 100)),
+    ];
+    let ranking = Ranking::of(candidates, rules);
+    let mut sorting = Sorting::new(&ranking);
+    for (poster, seed) in ranking.posters.into_iter().zip([1, 2, 3]) {
+        sorting.offer(poster, Some(art(seed)));
+    }
+    let shown = Shown {
+        tag: "original".into(),
+        print: Print::of_rgb(90, 128, &painted(1, 90, 128)).expect("print"),
+    };
+    let mut pool = sorting.finish(Timestamp::UNIX_EPOCH, Some(shown));
+    pool.jellyfin_pick = None;
+    let url = |poster: Option<&Poster>| poster.map(|poster| poster.url.clone());
+    let set = |hours: i64| Entry {
+        changed: Some(Timestamp::UNIX_EPOCH + SignedDuration::from_hours(hours)),
+        url: Some("c".into()),
+        ..Entry::default()
+    };
+
+    assert_eq!(url(choose(&pool, None, Some("original"))), Some("b".into()));
+    assert_eq!(url(choose(&pool, None, Some("by hand"))), Some("a".into()));
+    assert_eq!(
+        url(choose(&pool, Some(&set(-1)), Some("original"))),
+        Some("b".into())
+    );
+    assert_eq!(
+        url(choose(&pool, Some(&set(1)), Some("original"))),
+        Some("a".into())
+    );
+    assert_eq!(
+        url(pool.choose(Some("a"), pool.print_of("b"))),
+        Some("c".into())
+    );
+    pool.posters.truncate(2);
+    assert_eq!(url(pool.choose(Some("b"), pool.print_of("a"))), None);
+
+    let mut local = pool.posters[0].clone();
+    local.url = "vetrina:local".into();
+    local.print = Some(Print::of_rgb(90, 128, &painted(1, 90, 128)).unwrap());
+    pool.posters.insert(1, local);
+    assert_eq!(
+        url(pool.choose(Some("a"), pool.print_of("a"))),
+        Some("b".into())
+    );
+    pool.posters.truncate(2);
+    assert!(
+        pool.choose(Some("vetrina:local"), pool.print_of("vetrina:local"))
+            .is_none()
     );
 }
 
@@ -330,6 +547,7 @@ fn context(
         server.url()
     );
     Context {
+        trigger: crate::journal::Trigger::Manual,
         job: "posters",
         dry_run,
         config: Arc::new(Config::from_toml(&toml, Path::new("test.toml")).expect("config")),
@@ -657,4 +875,292 @@ async fn restore_leaves_posters_changed_by_hand_and_survives_a_corrupt_state() {
     assert_eq!(report.changes.len(), 2);
     assert_eq!(uploads().len(), 4);
     assert!(store.original_ids().expect("originals").is_empty());
+}
+
+#[test]
+fn priority_changes_the_first_turn_without_overriding_language_or_quality() {
+    let mut list = Vec::new();
+    for (provider, lang) in [
+        ("TheMovieDb", "en"),
+        ("TheMovieDb", "en"),
+        ("Fanart", "en"),
+        ("MoviePosterDB", "en"),
+        ("Other", "it"),
+    ] {
+        let mut item = candidate(
+            &format!("p{}", list.len()),
+            Some(lang),
+            (900, 1350),
+            (8.0, 12),
+        );
+        item.provider = Some(provider.into());
+        list.push(item);
+    }
+    let base = super::Config {
+        languages: vec!["en".into(), "it".into()],
+        ..Default::default()
+    };
+    let preferred = super::Config {
+        provider_priority: vec!["Other".into(), "movieposterdb".into(), "Fanart".into()],
+        ..base.clone()
+    };
+    assert_ne!(
+        super::rules(&base).fingerprint(),
+        super::rules(&preferred).fingerprint()
+    );
+    let pool = build(list, super::rules(&preferred));
+    assert_eq!(
+        pool.choose(None, None).expect("first").provider,
+        "MoviePosterDB"
+    );
+    assert_eq!(
+        pool.posters
+            .iter()
+            .map(|p| p.provider.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "MoviePosterDB",
+            "Fanart",
+            "TheMovieDb",
+            "Other",
+            "TheMovieDb"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn rotation_uploads_a_generated_poster_only_once_and_preserves_remote_cache() {
+    use super::{generated, store::fnv};
+    let dir = TempDir::new();
+    let fallback = fake_jellyfin();
+    let server = MockServer::start(move |request| {
+        if request.path.ends_with("/RemoteImages") {
+            return Reply::json(json!({"Images":[],"TotalRecordCount":0}));
+        }
+        fallback(request)
+    })
+    .await;
+    let ctx = context(
+        &server,
+        &dir,
+        client(&server, &dir, Mode::Live).await,
+        false,
+    );
+    let id = ItemId::parse(MOVIE_A).expect("id");
+    let store = Store::new(ctx.state(), true);
+    store.save_original(id, &original()).expect("original");
+    let bytes = crate::picture::Picture::blank(400, 600)
+        .encode_jpeg(90)
+        .expect("jpeg");
+    let print = generated::Print {
+        fingerprint: None,
+        key: format!("{:016x}", fnv(&bytes)),
+        model: "test".into(),
+        width: 400,
+        height: 600,
+        created: Timestamp::now(),
+    };
+    ctx.state()
+        .save_bytes(&print.path(id), &bytes)
+        .expect("local");
+    let mut art = generated::Artwork::default();
+    super::refresh_all(
+        ctx.jellyfin(),
+        ctx.state(),
+        &ctx.config().posters,
+        true,
+        &mut ctx.report(),
+        |_, _, _| {},
+        || false,
+    )
+    .await
+    .expect("refresh");
+    assert!(rotate(&ctx).await.expect("rotation").changes.is_empty());
+    art.insert(id, Some(print.clone()));
+    ctx.state().save(generated::FILE, &art).expect("metadata");
+    let report = rotate(&ctx).await.expect("rotation");
+    assert_eq!(report.changes.len(), 1, "{report}");
+    assert_eq!(
+        report.changes[0].swap.as_ref().expect("swap").to,
+        print.url(id)
+    );
+    let remote = &store.pools().expect("pools").items[&id];
+    assert!(remote.posters.is_empty());
+    let merged = generated::merge(&art, id, remote).expect("local pool");
+    assert!(merged.choose(Some(&print.url(id)), None).is_none());
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == format!("/Items/{MOVIE_A}/Images/Primary"))
+            .count(),
+        1
+    );
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|r| !r.path.ends_with("/RemoteImages/Download"))
+    );
+    assert_eq!(
+        store.load_original(id).expect("read").expect("saved").bytes,
+        original().bytes
+    );
+}
+
+#[tokio::test]
+async fn failed_generation_reserves_the_attempt_before_model_calls_and_obeys_the_budget() {
+    use super::{generate, generated};
+    let dir = TempDir::new();
+    let jellyfin = MockServer::start(fake_jellyfin()).await;
+    let id = ItemId::parse(MOVIE_A).expect("id");
+    let state = StateStore::open(dir.path()).expect("store");
+    let model = MockServer::start(move |request| {
+        let artwork = state
+            .load::<generated::Artwork>(generated::FILE)
+            .expect("artwork");
+        if !matches!(artwork.get(&id), Some(None)) {
+            return Reply::status(400);
+        }
+        if request.path == "/chat/completions" {
+            return Reply::json(
+                json!({"choices":[{"message":{"content":"A lighthouse in winter"}}]}),
+            );
+        }
+        Reply::status(503)
+    })
+    .await;
+    let mut ctx = context(
+        &jellyfin,
+        &dir,
+        client(&jellyfin, &dir, Mode::Live).await,
+        false,
+    );
+    ctx.trigger = crate::journal::Trigger::Scheduled;
+    let cfg = Arc::get_mut(&mut ctx.config).expect("config");
+    cfg.web.enabled = true;
+    cfg.web.actions = true;
+    cfg.posters.enabled = true;
+    cfg.curator.enabled = true;
+    cfg.curator.model = Some("text".into());
+    cfg.curator.image_model = Some("poster".into());
+    cfg.curator.base_url = Some(crate::config::BaseUrl::parse(model.url()).expect("url"));
+    cfg.curator.max_requests = 1;
+    let consent = generated::setting(cfg).expect("setting");
+    ctx.state()
+        .save(generated::OPT_IN, &consent)
+        .expect("opt in");
+    let item = ctx
+        .jellyfin()
+        .library_item(id)
+        .await
+        .expect("lookup")
+        .expect("title");
+    let title = Title::new(item, "skip");
+    let mut art = generated::Artwork::default();
+    assert!(
+        !generate::create(&ctx, &title, &mut art)
+            .await
+            .expect("budget")
+    );
+    assert!(art.is_empty());
+    assert!(model.requests().is_empty());
+    Arc::get_mut(&mut ctx.config)
+        .expect("config")
+        .curator
+        .max_requests = 2;
+    let error = generate::create(&ctx, &title, &mut art)
+        .await
+        .expect_err("image failed");
+    assert!(error.to_string().contains("503"), "{error}");
+    let mut reloaded = ctx
+        .state()
+        .load::<generated::Artwork>(generated::FILE)
+        .expect("reload");
+    assert!(matches!(reloaded.get(&id), Some(None)));
+    assert!(
+        !generate::create(&ctx, &title, &mut reloaded)
+            .await
+            .expect("already attempted")
+    );
+    assert_eq!(model.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn broken_generated_posters_fall_back_without_uploading_or_replacing_the_original() {
+    use super::generated;
+    for damaged in [false, true] {
+        let dir = TempDir::new();
+        let fallback = fake_jellyfin();
+        let server = MockServer::start(move |request| {
+            if request.path.ends_with("/RemoteImages") {
+                return Reply::json(json!({"Images":[],"TotalRecordCount":0}));
+            }
+            fallback(request)
+        })
+        .await;
+        let ctx = context(
+            &server,
+            &dir,
+            client(&server, &dir, Mode::Live).await,
+            false,
+        );
+        let id = ItemId::parse(MOVIE_A).expect("id");
+        let store = Store::new(ctx.state(), true);
+        let print = generated::Print {
+            fingerprint: None,
+            key: "0123456789abcdef".into(),
+            model: "image".into(),
+            width: 400,
+            height: 600,
+            created: Timestamp::UNIX_EPOCH,
+        };
+        if damaged {
+            ctx.state()
+                .save_bytes(&print.path(id), b"changed")
+                .expect("damaged");
+        }
+        let art = generated::Artwork::from([(id, Some(print))]);
+        ctx.state().save(generated::FILE, &art).expect("art");
+        let report = rotate(&ctx).await.expect("only local");
+        assert!(report.changes.is_empty());
+        assert_eq!(report.errors.len(), 1);
+        assert!(!store.rotation().expect("rotation").items.contains_key(&id));
+        assert!(server.requests().iter().all(|r| r.method == "GET"));
+
+        let rules = super::rules(&ctx.config().posters);
+        let mut pools = store.pools().expect("pools");
+        let mut pool = build(
+            ["https://art.invalid/1", "https://art.invalid/2"]
+                .into_iter()
+                .map(|url| candidate(url, Some("en"), (900, 1350), (8.0, 5)))
+                .collect(),
+            rules,
+        );
+        pool.fetched = ctx.now().timestamp();
+        let target = pool.posters[0].url.clone();
+        let mut rotation = Rotation::default();
+        rotation
+            .items
+            .insert(id, changed(&pool.posters[1].url, "tag"));
+        store.save_rotation(&rotation).expect("last remote");
+        pools.items.insert(id, pool);
+        store.save_pools(&pools).expect("pools");
+        store.save_original(id, &original()).expect("original");
+        let report = rotate(&ctx).await.expect("fallback");
+        assert_eq!(report.changes.len(), 1, "{report}");
+        assert_eq!(report.changes[0].swap.as_ref().expect("swap").to, target);
+        assert_eq!(report.errors.len(), 1);
+        assert!(
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .all(|r| r.path.ends_with("/RemoteImages/Download"))
+        );
+        assert_eq!(
+            store.load_original(id).expect("load").expect("saved").bytes,
+            original().bytes
+        );
+    }
 }

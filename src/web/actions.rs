@@ -51,6 +51,7 @@ pub(super) fn progress(web: &Web) -> Value {
         "result": progress.result.map(|result| json!({
             "pools": result.pools,
             "posters": result.posters,
+            "aside": result.aside,
             "errors": result.errors,
         })),
     })
@@ -62,19 +63,32 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let segments: Vec<&str> = request.uri().path().split('/').skip(1).collect();
+    enum Action {
+        Pools,
+        Priority,
+        Generation,
+        Refresh(ItemId),
+        Withdraw(ItemId),
+    }
     let target = match segments.as_slice() {
-        ["api", "pools"] => None,
-        ["api", "titles", id, "pool"] => Some(item_id(id)?),
+        ["api", "pools"] => Action::Pools,
+        ["api", "priority"] => Action::Priority,
+        ["api", "generation"] => Action::Generation,
+        ["api", "titles", id, "pool"] => Action::Refresh(item_id(id)?),
+        ["api", "titles", id, "withdraw"] => Action::Withdraw(item_id(id)?),
         _ => return Err(Fault::Method),
     };
     guard(request.headers())?;
-    Limited::new(request.into_body(), MAX_BODY)
+    let body = Limited::new(request.into_body(), MAX_BODY)
         .collect()
         .await
         .map_err(|_| Fault::Forbidden("an action takes no body larger than 1 KiB"))?;
     match target {
-        Some(id) => refresh_title(web, id).await,
-        None => start(web),
+        Action::Pools => start(web),
+        Action::Priority => save_priority(web, &body.to_bytes()).await,
+        Action::Generation => super::studio::toggle(web, &body.to_bytes()),
+        Action::Refresh(id) => refresh_title(web, id).await,
+        Action::Withdraw(id) => super::studio::withdraw(web, id, &body.to_bytes()).await,
     }
 }
 
@@ -122,7 +136,7 @@ fn same_origin(origin: &str, host: &str) -> bool {
         .is_ok_and(|host| host.origin() == origin.origin())
 }
 
-fn hold(state: &StateStore) -> Result<StateLock, Fault> {
+pub(super) fn hold(state: &StateStore) -> Result<StateLock, Fault> {
     match state.try_lock(Lock::Jobs) {
         Ok(lock) => {
             lock.claim(POOLS_JOB);
@@ -144,7 +158,7 @@ async fn connect(
     Client::connect(http.clone(), settings.clone(), Mode::DryRun, state).await
 }
 
-fn record(
+pub(super) fn record(
     state: &StateStore,
     http: &Http,
     report: &mut Report,
@@ -181,7 +195,11 @@ async fn refresh_title(web: &Web, id: ItemId) -> Result<Response<Body>, Fault> {
     };
     let answer = match outcome {
         Ok(None) => return Err(Fault::NotFound),
-        Ok(Some((was, posters))) => Ok(respond(json!({ "posters": posters, "was": was }))),
+        Ok(Some(rebuilt)) => Ok(respond(json!({
+            "posters": rebuilt.posters,
+            "aside": rebuilt.aside,
+            "was": rebuilt.was,
+        }))),
         Err(error) => {
             let text = format!("cannot refresh the poster pool: {}", describe(&error));
             report.error(&text);
@@ -270,4 +288,51 @@ impl Everything {
         progress.finished = Some(Timestamp::now());
         progress.result = Some(result);
     }
+}
+
+async fn save_priority(web: &Web, body: &[u8]) -> Result<Response<Body>, Fault> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Order {
+        previous: Vec<String>,
+        priority: Option<Vec<String>>,
+    }
+    if web.dry_run {
+        return Err(Fault::Forbidden("priority cannot change during a dry run"));
+    }
+    let order: Order =
+        serde_json::from_slice(body).map_err(|_| Fault::BadRequest("invalid provider order"))?;
+    let lock = hold(&web.state)?;
+    lock.claim("posters.priority");
+    let (started, clock) = (Timestamp::now(), Instant::now());
+    let snap = web.snapshot().await?;
+    if order.previous != snap.priority {
+        return Err(Fault::BadRequest(
+            "the order changed, refresh before saving",
+        ));
+    }
+    let config = &web.config.posters;
+    let known = snap.providers(config);
+    let result = if let Some(priority) = order.priority {
+        if priority.len() != known.len() || known.iter().any(|name| !priority.contains(name)) {
+            return Err(Fault::BadRequest(
+                "choose each available source exactly once",
+            ));
+        }
+        web.state
+            .save(posters::PRIORITY_FILE, &priority)
+            .map_err(|e| Fault::State(e.to_string()))?;
+        priority
+    } else {
+        web.state
+            .remove(posters::PRIORITY_FILE)
+            .map_err(|e| Fault::State(e.to_string()))?;
+        config.provider_priority.clone()
+    };
+    let mut report = Report::new("posters.priority", false);
+    report.change(
+        crate::report::Change::new("priority", "Poster providers").detail(result.join(" → ")),
+    );
+    record(&web.state, &web.http, &mut report, started, clock);
+    Ok(respond(json!({"priority":result})))
 }

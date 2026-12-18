@@ -22,6 +22,7 @@ async fn context(jellyfin: &MockServer, dir: &TempDir, seasons: &str) -> Context
     );
     let config = Config::from_toml(&text, Path::new("test.toml")).expect("config");
     Context {
+        trigger: crate::journal::Trigger::Manual,
         job: "seasons",
         dry_run: false,
         now: config.timezone.now(),
@@ -123,4 +124,38 @@ async fn lists_follow_the_cursor_and_are_cached() {
     assert_eq!(report.errors.len(), 1, "{report}");
     assert!(report.errors[0].contains("without any titles"), "{report}");
     assert_eq!(mdblist.requests().len(), 3);
+}
+
+#[test]
+fn failed_additions_do_not_claim_success_or_a_removal_that_was_never_sent() {
+    use super::Membership;
+    use crate::curator::history::Outcome;
+    use crate::model::ItemId;
+    let member = ItemId::parse(crate::testkit::MOVIE_A).expect("member");
+    let other = ItemId::parse(crate::testkit::MOVIE_B).expect("other");
+    let sync = Membership {
+        previous: Some([member].into_iter().collect()),
+        attempted: Some(Outcome::Added),
+        ..Default::default()
+    };
+    assert_eq!(
+        sync.outcome(other, true, true, true),
+        (Some(false), Outcome::Failed)
+    );
+    assert_eq!(
+        sync.outcome(member, false, true, true),
+        (Some(true), Outcome::Deferred)
+    );
+    assert_eq!(
+        sync.outcome(member, true, true, true),
+        (Some(true), Outcome::AlreadyIn)
+    );
+    assert_eq!(
+        Membership::default().outcome(member, true, true, true),
+        (None, Outcome::Unconfirmed)
+    );
+    assert_eq!(
+        Membership::default().outcome(member, true, false, false),
+        (None, Outcome::BelowMinimum)
+    );
 }

@@ -13,6 +13,7 @@ use crate::jellyfin::{Client, ItemField, ItemSummary, Mode, Settings};
 use crate::journal::{JOURNAL_FILE, Journal};
 use crate::model::{CollectionId, ImageType, ItemId, ItemKind, SeasonKey};
 use crate::posters::Title;
+use crate::posters::generated::{self, Artwork};
 use crate::posters::pool::Pool;
 use crate::posters::store::{ORIGINALS_DIR, POOLS_FILE, Pools, ROTATION_FILE, Rotation, fnv};
 use crate::report::describe;
@@ -20,7 +21,10 @@ use crate::seasons::{COLLECTIONS_FILE, Recorded};
 use crate::state::StateStore;
 use crate::verdicts::{VERDICTS_FILE, Verdicts};
 
-const WATCHED: [&str; 7] = [
+const WATCHED: [&str; 10] = [
+    generated::OPT_IN,
+    crate::posters::PRIORITY_FILE,
+    generated::FILE,
     ROTATION_FILE,
     POOLS_FILE,
     JOURNAL_FILE,
@@ -59,7 +63,9 @@ pub(super) struct Snapshot {
     pub(super) stamp: Stamp,
     rotation: Result<Rotation, String>,
     pools: Result<Pools, String>,
+    pub(super) artwork: Result<Artwork, String>,
     pools_current: bool,
+    pub(super) priority: Vec<String>,
     journal: Result<Journal, String>,
     verdicts: Result<Option<Verdicts>, String>,
     collections: Result<BTreeMap<SeasonKey, Recorded>, String>,
@@ -69,13 +75,29 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) fn load(state: &StateStore, stamp: Stamp, fingerprint: &str) -> Self {
+    pub(super) fn load(
+        state: &StateStore,
+        stamp: Stamp,
+        fingerprint: &str,
+        priority: Vec<String>,
+    ) -> Self {
         let rotation = state
             .load::<Rotation>(ROTATION_FILE)
             .map_err(|error| describe(&error));
-        let pools = state
+        let mut pools = state
             .load::<Pools>(POOLS_FILE)
             .map_err(|error| describe(&error));
+        let artwork = state
+            .load::<Artwork>(generated::FILE)
+            .map_err(|error| describe(&error));
+        if let (Ok(pools), Ok(art)) = (&mut pools, &artwork) {
+            for (&id, print) in art {
+                if let Some(print) = print {
+                    let pool = pools.items.entry(id).or_insert_with(Pool::unfetched);
+                    pool.posters.push(print.poster(id));
+                }
+            }
+        }
         let journal = state
             .load::<Journal>(JOURNAL_FILE)
             .map_err(|error| describe(&error));
@@ -83,7 +105,7 @@ impl Snapshot {
         for poster in pools
             .iter()
             .flat_map(|pools| pools.items.values())
-            .flat_map(|pool| &pool.posters)
+            .flat_map(Pool::all)
         {
             remote.insert(
                 key(&poster.url),
@@ -120,6 +142,8 @@ impl Snapshot {
         }
         Self {
             stamp,
+            priority,
+            artwork,
             pools_current: pools.as_ref().is_ok_and(|pools| pools.rules == fingerprint),
             rotation,
             pools,
@@ -173,6 +197,31 @@ impl Snapshot {
         } else {
             &NO_POOLS
         }
+    }
+
+    pub(super) fn providers(&self, config: &crate::posters::Config) -> Vec<String> {
+        let mut providers: Vec<String> = Vec::new();
+        let candidates = self
+            .pools()
+            .values()
+            .flat_map(Pool::all)
+            .filter(|p| !p.url.starts_with(generated::PREFIX))
+            .map(|p| &p.provider);
+        for name in self
+            .priority
+            .iter()
+            .chain(&config.provider_priority)
+            .chain(candidates)
+        {
+            if !name.trim().is_empty()
+                && !providers
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(name))
+            {
+                providers.push(name.clone());
+            }
+        }
+        providers
     }
 
     pub(super) fn pools_current(&self) -> bool {
