@@ -63,6 +63,7 @@ let goodAt = 0;
 let navigations = 0;
 let wall = null;
 let runLimit = 20;
+let activityFilter = "";
 
 function h(tag, props, ...kids) {
   const el = document.createElement(tag);
@@ -276,19 +277,26 @@ function broken(event) {
   if (img.alt) box.append(h("span", { class: "gone-t" }, "No picture"));
 }
 
-function picture(attrs) {
+function picture(attrs, onError) {
   const img = h("img", Object.assign({ loading: "lazy", decoding: "async", width: "320", height: "480" }, attrs));
-  img.addEventListener("error", broken);
+  img.addEventListener("error", onError || broken);
   return img;
 }
 
-function art(id, tag, name, sizes, cls) {
-  return h("div", { class: "print" + (cls ? " " + cls : "") }, picture({
-    alt: name,
-    sizes: sizes || "120px",
-    srcset: [160, 320, 640].map((w) => src(id, w, tag) + " " + w + "w").join(", "),
-    src: src(id, 320, tag),
-  }));
+function sized(id, tag, sizes) {
+  return { sizes, srcset: [160, 320, 640].map((w) => src(id, w, tag) + " " + w + "w").join(", "), src: src(id, 320, tag) };
+}
+
+function art(id, tag, name, sizes, cls, fallback) {
+  const box = h("div", { class: "print" + (cls ? " " + cls : "") });
+  box.append(picture(Object.assign({ alt: name }, sized(id, tag, sizes || "120px")), fallback ? () => box.replaceWith(fallback()) : null));
+  return box;
+}
+
+function collage(list, name, cls) {
+  const picks = (list || []).slice(0, 4);
+  if (!picks.length) return h("div", { class: "print tile" + (cls ? " " + cls : "") }, h("span", { class: "tp" }, name), h("span", { class: "tl" }, "no picture"));
+  return h("div", { class: "print collage" + (cls ? " " + cls : ""), role: "img", "aria-label": name }, picks.map((m) => picture(Object.assign({ alt: "" }, sized(m.id, m.tag, "(min-width: 900px) 140px, 30vw")), (event) => event.currentTarget.replaceWith(h("span")))));
 }
 
 function remote(p, name, cls) {
@@ -499,7 +507,7 @@ function shelfTile(res, v) {
 
 function flipCard(r) {
   const name = label(r);
-  const after = r.state === "changed" ? art(r.id, r.tag || r.at, name, "(min-width: 900px) 150px, 30vw") : remote(r.poster, name);
+  const after = r.state === "changed" ? art(r.id, r.tag, name, "(min-width: 900px) 150px, 30vw") : remote(r.poster, name);
   const front = h("a", { class: "face front", href: "#/title/" + encodeURIComponent(r.id), "aria-label": titled(r) }, after);
   const back = h("div", { class: "face back", inert: true });
   const flip = h("div", { class: "flip" }, front, back);
@@ -730,7 +738,7 @@ function sourcesSection(v) {
 }
 
 function fan(members) {
-  return h("span", { class: "fan", "aria-hidden": "true" }, (members || []).slice(0, 4).map((m) => art(m.id, null, "", "48px", "fanp")));
+  return h("span", { class: "fan", "aria-hidden": "true" }, (members || []).slice(0, 4).map((m) => art(m.id, m.tag, "", "48px", "fanp")));
 }
 
 function shelvesSection(res) {
@@ -1115,7 +1123,7 @@ function titleView(d, r) {
 function memberCard(m) {
   const name = label(m);
   return h("li", { class: "pc" }, h("a", { class: "wl", href: "#/title/" + encodeURIComponent(m.id) },
-    art(m.id, null, name, "(min-width: 900px) 160px, 31vw"),
+    art(m.id, m.tag, name, "(min-width: 900px) 160px, 31vw"),
     h("span", { class: "nm" }, name),
     m.year ? h("span", { class: "sub dim" }, String(m.year)) : null));
 }
@@ -1152,7 +1160,7 @@ function seasonView(d, r) {
       key: "se-hero",
       sig: JSON.stringify(["se", s, all.today, all.enabled]),
       build: () => h("section", { class: "hero wide window" }, backLink("#/"),
-        h("div", { class: "frames", "data-n": 1 }, c ? art(c.id, null, s.name + " collection", "(min-width: 900px) 320px, 60vw", "big") : h("div", { class: "print tile big" }, h("span", { class: "tp" }, s.name), h("span", { class: "tl" }, "no collection"))),
+        h("div", { class: "frames", "data-n": 1 }, c ? art(c.id, null, s.name + " collection", "(min-width: 900px) 280px, 60vw", "big", () => collage(c.members, s.name + " collection", "big")) : h("div", { class: "print tile big" }, h("span", { class: "tp" }, s.name), h("span", { class: "tl" }, "no collection"))),
         h("div", { class: "facts" },
           h("h1", { tabindex: "-1" }, s.name),
           h("p", { class: "lead" + (s.active ? " live" : "") }, s.active ? icon("check") : icon("clock"), all.enabled ? seasonState(s) : "seasons are turned off"),
@@ -1180,11 +1188,13 @@ function shelfView(d, r) {
     jellyfinBanner(c.jellyfin),
     {
       key: "sf-hero",
-      sig: JSON.stringify(["sf", s.id, s.name, s.created_at, c.model, s.members && s.members.length, others.map((x) => [x.id, x.name])]),
-      build: () => h("section", { class: "card wide shelfhead window" }, backLink("#/"),
-        h("h1", { tabindex: "-1" }, s.name),
-        h("p", { class: "lead" }, "Built by ", h("code", null, c.model), " · ", stamp(s.created_at, "when"), s.members ? " · " + plural(s.members.length, "title", "titles") : ""),
-        others.length ? h("p", { class: "shelfchips" }, "Other shelves: ", others.map((x) => h("a", { class: "chip", href: "#/shelf/" + encodeURIComponent(x.id) }, x.name))) : null),
+      sig: JSON.stringify(["sf", s.id, s.name, s.created_at, c.model, s.members && s.members.slice(0, 4), s.members && s.members.length, others.map((x) => [x.id, x.name])]),
+      build: () => h("section", { class: "hero wide window" }, backLink("#/"),
+        h("div", { class: "frames", "data-n": 1 }, collage(s.members, s.name, "big")),
+        h("div", { class: "facts" },
+          h("h1", { tabindex: "-1" }, s.name),
+          h("p", { class: "lead" }, "Built by ", h("code", null, c.model), " · ", stamp(s.created_at, "when"), s.members ? " · " + plural(s.members.length, "title", "titles") : ""),
+          others.length ? h("p", { class: "shelfchips" }, "Other shelves: ", others.map((x) => h("a", { class: "chip", href: "#/shelf/" + encodeURIComponent(x.id) }, x.name))) : null)),
     },
     block("sf-members", ["sfm", s.members], "wide", "On the shelf", null, () => members(s.members)),
   ];
@@ -1249,6 +1259,13 @@ function runCard(run) {
   };
 }
 
+function activityQuery(q) {
+  const out = new URLSearchParams({ limit: runLimit });
+  if (q.get("job")) out.set("job", q.get("job"));
+  if (q.get("errors") === "1") out.set("errors", "1");
+  return out.toString();
+}
+
 function older() {
   runLimit = Math.min(500, runLimit + 20);
   render(false);
@@ -1261,7 +1278,7 @@ function activityView(d, r) {
   const errorsOnly = r.q.get("errors") === "1";
   if (res.e) return [failed("act", "The activity", res, "wide")];
   const a = res.v;
-  const jobs = [...new Set(a.runs.map((x) => x.job))].sort();
+  const jobs = d.overview.v ? d.overview.v.jobs.map((x) => x.name) : [...new Set(a.runs.map((x) => x.job))].sort();
   const runs = a.runs.filter((x) => (!job || x.job === job) && (!errorsOnly || (x.errors || []).length || x.errors_cut));
   const link = (j, e) => {
     const q = new URLSearchParams();
@@ -1275,18 +1292,18 @@ function activityView(d, r) {
     sig: JSON.stringify(["ah", a.total, jobs, job, errorsOnly, a.runs.length]),
     build: () => h("section", { class: "controls wide", "aria-label": "Activity filters" },
       h("h1", { tabindex: "-1" }, "Activity"),
-      h("p", { class: "count" }, a.total ? plural(a.total, "run", "runs") + " recorded, newest first" : ""),
-      jobs.length > 1 || errorsOnly ? h("nav", { class: "chips", "aria-label": "Filter runs" },
+      h("p", { class: "count" }, a.total ? plural(a.total, "run", "runs") + (job || errorsOnly ? " match" : " recorded") + ", newest first" : ""),
+      a.total || job || errorsOnly ? h("nav", { class: "chips", "aria-label": "Filter runs" },
         h("a", { class: "fchip", href: link("", errorsOnly), "aria-current": job ? null : "true" }, "All jobs"),
         jobs.map((j) => h("a", { class: "fchip", href: link(j, errorsOnly), "aria-current": j === job ? "true" : null }, jobName(j))),
         h("a", { class: "fchip", href: link(job, !errorsOnly), "aria-current": errorsOnly ? "true" : null }, icon("warn"), "With errors")) : null),
   };
   const out = [head];
-  if (!a.runs.length) {
+  if (!a.runs.length && !job && !errorsOnly) {
     out.push(block("act-empty", ["ae"], "wide", "No runs yet", null, () => blank("Nothing has been recorded.", "The journal starts with this release: every scheduled or manual run lands here, with its changes and errors.")));
     return out;
   }
-  if (!runs.length) out.push(block("act-none", ["an", job, errorsOnly], "wide", "No matching runs", null, () => blank("No loaded run matches these filters.")));
+  if (!runs.length) out.push(block("act-none", ["an", job, errorsOnly], "wide", "No matching runs", null, () => blank("No recorded run matches these filters.")));
   out.push(...runs.map(runCard));
   if (a.runs.length < a.total) {
     out.push({
@@ -1304,7 +1321,7 @@ const VIEWS = {
   title: { nav: "wall", paths: (r) => ({ title: "api/titles/" + encodeURIComponent(r.arg) }), render: titleView },
   season: { nav: "home", paths: () => ({ seasons: "api/seasons" }), render: seasonView },
   shelf: { nav: "home", paths: () => ({ curator: "api/curator" }), render: shelfView },
-  activity: { nav: "activity", paths: () => ({ activity: "api/activity?limit=" + runLimit }), render: activityView },
+  activity: { nav: "activity", paths: (r) => ({ activity: "api/activity?" + activityQuery(r.q) }), render: activityView },
 };
 
 function skeleton() {
@@ -1370,6 +1387,8 @@ function routeChanged() {
     return;
   }
   const fresh = key !== lastRoute;
+  if (r.name === "activity" && (fresh || r.q.toString() !== activityFilter)) runLimit = 20;
+  activityFilter = r.q.toString();
   lastRoute = key;
   render(fresh);
 }

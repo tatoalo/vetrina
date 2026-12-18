@@ -427,6 +427,8 @@ a.tile-s:hover { border-color: var(--neutral); }
   object-fit: cover;
 }
 
+.collage { display: grid; grid-template: 1fr 1fr / 1fr 1fr; gap: 2px; }
+
 .print.gone {
   display: grid;
   place-items: center;
@@ -1105,8 +1107,7 @@ select {
   box-shadow: 0 0 0 1px rgb(255 255 255 / 0.07), 0 34px 50px -30px rgb(0 0 0 / 0.95), 0 0 80px -20px rgb(255 220 170 / 0.12);
 }
 
-.facts h1,
-.shelfhead h1 {
+.facts h1 {
   margin: 6px 0 14px;
   font-size: 1.75rem;
   line-height: 1.15;
@@ -1370,7 +1371,7 @@ select {
 
   .frames[data-n="3"] { grid-template-columns: repeat(3, 210px); }
 
-  .facts h1, .shelfhead h1 { font-size: 2.25rem; }
+  .facts h1 { font-size: 2.25rem; }
 
   .foot { padding: 0 28px 32px; }
 }
