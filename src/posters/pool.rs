@@ -19,6 +19,8 @@ pub struct Poster {
     pub provider: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default, rename = "thumb", skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
 }
 
 impl Poster {
@@ -55,7 +57,7 @@ pub struct Rules<'a> {
 impl Rules<'_> {
     pub fn fingerprint(&self) -> String {
         format!(
-            "mix{MAIN_SHARE}|{}|{}|{}",
+            "mix{MAIN_SHARE}|thumbs|{}|{}|{}",
             self.languages.join(","),
             self.min_width,
             self.size
@@ -202,6 +204,7 @@ fn rank(image: RemoteImage, rules: Rules<'_>) -> Option<(usize, Ranked)> {
                 provider: image.provider.unwrap_or_default(),
                 width,
                 height,
+                thumbnail: image.thumbnail_url.filter(|url| !url.trim().is_empty()),
             },
         },
     ))
