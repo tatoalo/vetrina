@@ -362,6 +362,8 @@ fn title(id: u32, tag: Option<&str>, held: bool) -> Title {
     Title {
         id: ItemId::parse(&format!("{id:032x}")).expect("id"),
         label: format!("title {id}"),
+        name: format!("title {id}"),
+        original_title: None,
         tag: tag.map(str::to_owned),
         blur: None,
         held,
@@ -926,6 +928,85 @@ fn priority_changes_the_first_turn_without_overriding_language_or_quality() {
             "TheMovieDb"
         ]
     );
+}
+
+#[tokio::test]
+async fn poster_lookup_merges_alternative_movie_posters_with_jellyfins_remote_images() {
+    use super::amp;
+    use super::prints::Prints;
+
+    let fallback = fake_jellyfin();
+    let server = MockServer::start(move |request| {
+        if request.path.ends_with("/RemoteImages") {
+            return Reply::json(json!({
+                "Images": [{
+                    "Url": "https://art.invalid/jellyfin.jpg",
+                    "ProviderName": "Fanart",
+                    "Width": 1000,
+                    "Height": 1500,
+                    "Language": "en",
+                    "CommunityRating": 8.0,
+                    "VoteCount": 10
+                }],
+                "TotalRecordCount": 1
+            }));
+        }
+        fallback(request)
+    })
+    .await;
+    let archive = MockServer::start(|request| {
+        assert_eq!(request.param("s").as_deref(), Some("Alpha"));
+        Reply::html(
+            r#"<div id="posts-container" data-pages="1">
+                <div id="post-1">
+                    <img width="700" height="1050" src="https://art.invalid/amp.jpg" class="attachment-full wp-post-image" />
+                    <h2 class="entry-title"><a href="https://alternativemovieposters.com/amp/alpha-by-artist/">Alpha by Artist</a></h2>
+                </div>
+            </div>"#,
+        )
+    })
+    .await;
+    let dir = TempDir::new();
+    let ctx = context(
+        &server,
+        &dir,
+        client(&server, &dir, Mode::Live).await,
+        false,
+    );
+    let movie = Title {
+        id: ItemId::parse(MOVIE_A).expect("id"),
+        label: "Alpha".into(),
+        name: "Alpha".into(),
+        original_title: None,
+        tag: None,
+        blur: None,
+        held: false,
+    };
+    let store = Store::new(ctx.state(), true);
+    let mut prints = Prints::open(&store);
+    let source = amp::Source::at(crate::remote::client().expect("client"), archive.url(), 3);
+    let mut report = ctx.report();
+    let config = &ctx.config().posters;
+    let pool = super::build(
+        ctx.jellyfin(),
+        Some(&source),
+        &mut prints,
+        super::rules(config),
+        &movie,
+        ctx.now().timestamp(),
+        &mut report,
+    )
+    .await
+    .expect("pool");
+    let providers: Vec<&str> = pool.posters.iter().map(|p| p.provider.as_str()).collect();
+    assert!(providers.contains(&"Fanart"), "{providers:?}");
+    assert!(providers.contains(&amp::PROVIDER), "{providers:?} {report}");
+    assert!(
+        pool.posters
+            .iter()
+            .any(|p| p.url == "https://art.invalid/amp.jpg" && p.language == "en")
+    );
+    assert!(report.errors.is_empty(), "{report}");
 }
 
 #[tokio::test]

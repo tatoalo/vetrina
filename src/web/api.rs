@@ -30,11 +30,12 @@ const STATES: [&str; 6] = [
     "failed",
     "no_poster",
 ];
-const PROVIDER_HOSTS: [(&str, &str); 4] = [
+const PROVIDER_HOSTS: [(&str, &str); 5] = [
     ("movieposterdb.com", "MoviePosterDB"),
     ("tmdb.org", "TheMovieDb"),
     ("fanart.tv", "Fanart"),
     ("thetvdb.com", "TheTVDB"),
+    ("alternativemovieposters.com", "AlternativeMoviePosters"),
 ];
 
 struct View<'a> {
