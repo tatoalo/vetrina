@@ -181,9 +181,10 @@ async fn lifecycle(server: &Server, dir: &Path, name: &str) -> Result<(), String
     })?;
 
     let live = server.run(&open, mdblist, false).await;
-    ensure(live.is_ok() && actions(&live) == ["create"], || {
-        format!("live run: {live}")
-    })?;
+    ensure(
+        live.is_ok() && actions(&live) == ["create", "describe", "cover"],
+        || format!("live run: {live}"),
+    )?;
     let id = find(&inspect, name)
         .await?
         .ok_or("the collection was not created")?;
