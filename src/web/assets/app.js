@@ -32,10 +32,11 @@ const PROVIDERS = { TheMovieDb: ["TMDb", "s1"], Fanart: ["Fanart", "s2"], TheTVD
 const STATES = { changed: "New poster", never_changed: "Original", held: "Held", kept: "Kept by hand", failed: "Failed", no_poster: "No poster" };
 const READY = { ready: "pool ready", refresh: "pool is refreshed first", lookup: "posters are looked up first", single: "only one poster" };
 const ACTIONS = { enable: "Enabled", disable: "Disabled", priority: "Updated priority", generate: "Generated poster", withdraw: "Withdrew from rotation", pool: "Pool refreshed", rotate: "New poster", keep: "Kept", restore: "Restored", classify: "Classified", write: "Wrote", create: "Created", add: "Added to", remove: "Removed from", delete: "Deleted" };
-const STATUS = { 0: "vetrina did not answer.", 400: "The request was refused.", 404: "Not found.", 500: "vetrina could not read its state.", 502: "A service vetrina depends on failed.", 503: "vetrina is unavailable right now." };
+const STATUS = { 0: "vetrina did not answer.", 400: "The request was refused.", 401: "You are signed out.", 404: "Not found.", 500: "vetrina could not read its state.", 502: "A service vetrina depends on failed.", 503: "vetrina is unavailable right now." };
 const TRIGGERS = { manual: ["by hand", "started by hand"], dashboard: ["from the dashboard", "started from the dashboard"] };
 const REFUSED = {
   0: "No answer from vetrina. Check the connection and try again.",
+  401: "You are signed out. Reload the page to sign in again.",
   403: "vetrina refused the action from this page. Reload the page and try again.",
   404: "vetrina no longer knows this title. It may have left the library.",
   405: "Actions are turned off on this server.",
@@ -81,6 +82,9 @@ let statusSig = "";
 let skew = 0;
 let overview = null;
 let staleSince = null;
+let signedOut = false;
+let firstVersion = null;
+let updated = false;
 let generation = 0;
 let lastRoute = "";
 let lastLoad = 0;
@@ -288,7 +292,7 @@ async function post(path, payload) {
     body = null;
   }
   if (!res.ok) {
-    const fault = new Fault(res.status, body && typeof body.error === "string" ? body.error : "");
+    const fault = new Fault(res.status, res.status === 401 ? REFUSED[401] : body && typeof body.error === "string" ? body.error : "");
     fault.busy = body && typeof body.busy === "string" ? body.busy : "";
     throw fault;
   }
@@ -528,7 +532,7 @@ function jellyfinBanner(j) {
 function renderStatus() {
   const o = overview;
   const kids = [];
-  const sig = JSON.stringify([o && (o.v ? [o.v.dry_run, o.v.curator, o.v.classify, o.v.jellyfin, o.v.heartbeat_secs > 180, o.v.heartbeat_secs == null, o.v.jobs, o.v.version, o.v.timezone, o.v.actions] : o.e.message), staleSince]);
+  const sig = JSON.stringify([o && (o.v ? [o.v.dry_run, o.v.curator, o.v.classify, o.v.jellyfin, o.v.heartbeat_secs > 180, o.v.heartbeat_secs == null, o.v.jobs, o.v.version, o.v.timezone, o.v.actions] : o.e.message), staleSince, signedOut, updated]);
   if (sig === statusSig) return;
   statusSig = sig;
   if (!o) {
@@ -551,10 +555,13 @@ function renderStatus() {
       kids.push(chip(v.heartbeat_secs == null ? "Scheduler heartbeat missing" : "Scheduler silent for " + span(v.heartbeat_secs), "crit", "warn"));
     }
 
-  } else {
+  } else if (!signedOut) {
     kids.push(chip("vetrina: " + (STATUS[o.e.status] || "error") + " " + o.e.message, "crit", "warn"));
   }
-  if (staleSince) kids.push(chip("Refresh failed, showing data from " + F.time.format(new Date(staleSince)), "warn", "warn"));
+  const reload = (text) => h("button", { type: "button", class: "chip pill", on: { click: () => location.reload() } }, icon("refresh"), text);
+  if (signedOut) kids.push(chip("Signed out", "crit", "warn"), reload("Sign in again"));
+  else if (staleSince) kids.push(chip("Refresh failed, showing data from " + F.time.format(new Date(staleSince)), "warn", "warn"));
+  if (updated) kids.push(chip("vetrina was updated", "acc", "check"), reload("Reload"));
   const health = document.getElementById("health");
   health.classList.toggle("attention", Boolean(kids.length));
   health.replaceChildren(h("i", { class: "dot" }), kids.length ? "Status" : "Live", icon("chevron"));
@@ -2252,6 +2259,11 @@ async function render(fresh) {
     const t = Date.parse(d.overview.v.now);
     if (!Number.isNaN(t) && !d.overview.stale) skew = t - Date.now();
   }
+  signedOut = (d.overview.stale || d.overview.e)?.status === 401;
+  if (d.overview.v && !d.overview.stale) {
+    firstVersion ??= d.overview.v.version;
+    updated = d.overview.v.version !== firstVersion;
+  }
   const stale = Object.values(d).find((x) => x.stale);
   if (!stale) goodAt = lastLoad;
   staleSince = stale ? goodAt : null;
@@ -2312,6 +2324,7 @@ function routeChanged() {
 
 const THEMES = ["auto", "light", "dark"];
 const THEME_TEXT = { auto: "Theme follows the system", light: "Light theme", dark: "Dark theme" };
+const BARS = { light: "#f7f5ef", dark: "#111615" };
 let theme = "auto";
 
 function applyTheme() {
@@ -2321,6 +2334,9 @@ function applyTheme() {
   themeButton.replaceChildren(icon(theme === "auto" ? "auto" : theme === "light" ? "sun" : "moon"));
   themeButton.setAttribute("aria-label", THEME_TEXT[theme] + ". Switch to: " + THEME_TEXT[next].toLowerCase());
   themeButton.title = THEME_TEXT[theme];
+  for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
+    meta.content = BARS[theme] || BARS[String(meta.getAttribute("media")).includes("dark") ? "dark" : "light"];
+  }
 }
 
 function stored(value) {

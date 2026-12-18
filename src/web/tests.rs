@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use hyper::header::{
-    ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
@@ -91,6 +92,32 @@ async fn only_reads_are_answered_and_every_answer_is_locked_down() {
     let overview = body(overview).await;
     assert_eq!(overview["jellyfin"]["reachable"], json!(false));
     assert!(!overview.to_string().contains("test-key"));
+}
+
+#[tokio::test]
+async fn the_app_manifest_and_its_icons_are_served() {
+    let dir = TempDir::new();
+    let web = web(&dir);
+    let response = send(&web, Method::GET, "/manifest.webmanifest").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[CONTENT_TYPE],
+        "application/manifest+json"
+    );
+    let manifest = body(response).await;
+    assert_eq!(manifest["display"], "standalone");
+    let shortcuts = manifest["shortcuts"].as_array().expect("shortcuts");
+    let icons: Vec<&Value> = [&manifest]
+        .into_iter()
+        .chain(shortcuts)
+        .flat_map(|entry| entry["icons"].as_array().expect("icons"))
+        .collect();
+    for icon in icons {
+        let src = icon["src"].as_str().expect("src");
+        let served = send(&web, Method::GET, &format!("/{src}")).await;
+        assert_eq!(served.status(), StatusCode::OK, "{src}");
+        assert_eq!(served.headers()[CONTENT_TYPE], "image/png", "{src}");
+    }
 }
 
 #[tokio::test]

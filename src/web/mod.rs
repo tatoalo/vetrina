@@ -48,7 +48,7 @@ const CLOSE_GRACE: Duration = Duration::from_secs(30);
 const MAX_HEADER_BYTES: usize = 16 << 10;
 const UPSTREAM_TIMEOUT_SECS: u64 = 15;
 const UPSTREAM_CONNECT_SECS: u64 = 5;
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const INDEX_HTML: &[u8] = include_bytes!("assets/index.html");
 const APP_CSS: &[u8] = include_bytes!("assets/app.css");
 const APP_JS: &[u8] = include_bytes!("assets/app.js");
@@ -244,6 +244,31 @@ impl Web {
             )),
             ["app.css"] => Ok(asset(APP_CSS, "text/css; charset=utf-8", headers)),
             ["app.js"] => Ok(asset(APP_JS, "text/javascript; charset=utf-8", headers)),
+            ["manifest.webmanifest"] => Ok(asset(
+                include_bytes!("assets/manifest.webmanifest"),
+                "application/manifest+json",
+                headers,
+            )),
+            ["icon-192.png"] => Ok(asset(
+                include_bytes!("assets/icon-192.png"),
+                "image/png",
+                headers,
+            )),
+            ["icon-512.png"] => Ok(asset(
+                include_bytes!("assets/icon-512.png"),
+                "image/png",
+                headers,
+            )),
+            ["icon-maskable-512.png"] => Ok(asset(
+                include_bytes!("assets/icon-maskable-512.png"),
+                "image/png",
+                headers,
+            )),
+            ["apple-touch-icon.png"] => Ok(asset(
+                include_bytes!("assets/apple-touch-icon.png"),
+                "image/png",
+                headers,
+            )),
             ["api", "overview"] => api::overview(self).await.map(json),
             ["api", "seasons"] => api::seasons(self).await.map(json),
             ["api", "curator"] => api::curator(self, query).await.map(json),

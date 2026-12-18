@@ -93,7 +93,7 @@ The config is TOML; an unknown key is an error that names the key and line. `vet
 
 ## Dashboard
 
-With `web.enabled = true`, `vetrina run` serves the dashboard on `web.listen`.
+With `web.enabled = true`, `vetrina run` serves the dashboard on `web.listen`. It can be added to the home screen as an app, with no offline mode because it shows live data.
 
 - **Window** shows recent changes, Up Next and the two-week forecast. Use **Show previous** to compare the latest posters. Open the status control for the scheduler heartbeat and job times.
 - **Wall** searches the library with `/`. Filter by state or sort by due date, then open a title to compare its current poster, next candidate and saved original.
