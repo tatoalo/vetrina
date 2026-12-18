@@ -276,14 +276,8 @@ impl<'a> Dresser<'a> {
         let item = face.id.item_id();
         let matched = record.provider_ids();
         let mut update = record.clone();
-        let mut notes = Vec::new();
-        if !record.locked() {
-            update.lock();
-            notes.push("locked".to_owned());
-        }
         if !matched.is_empty() {
             update.clear_provider_ids();
-            notes.push(format!("dropped the false match {}", matched.join(", ")));
         }
         let wanted = face.text.map(str::trim);
         let written = wanted.and_then(|wanted| {
@@ -299,11 +293,11 @@ impl<'a> Dresser<'a> {
         }
         if update != record {
             self.client.update_collection(face.id, &update).await?;
-            if !notes.is_empty() {
+            if !matched.is_empty() {
                 report.change(
-                    Change::new("lock", face.name)
+                    Change::new("unmatch", face.name)
                         .item(item)
-                        .detail(notes.join(", ")),
+                        .detail(format!("dropped the false match {}", matched.join(", "))),
                 );
             }
             if let Some(text) = written {
