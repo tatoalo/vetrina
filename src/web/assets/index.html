@@ -2,13 +2,31 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
 <title>vetrina</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231e3b33'/%3E%3Cpath d='M4 8h24v5c0 2-2 3-4 3s-4-1-4-3c0 2-2 3-4 3s-4-1-4-3c0 2-2 3-4 3s-4-1-4-3z' fill='%23f3ede2'/%3E%3Crect x='9' y='18' width='14' height='9' rx='1.5' fill='%23e9b86a'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="app.css">
 <script src="app.js" defer></script>
 </head>
 <body>
-<h1>vetrina</h1>
-<pre id="overview">Loading…</pre>
+<a class="skip" id="skip" href="#/">Skip to the content</a>
+<header class="top">
+<div class="awning" aria-hidden="true"></div>
+<div class="topbar">
+<a class="brand" href="#/">vetrina</a>
+<nav class="views" aria-label="Views">
+<a href="#/" data-nav="home">Window</a>
+<a href="#/wall" data-nav="wall">Wall</a>
+<a href="#/activity" data-nav="activity">Activity</a>
+</nav>
+<button class="theme" id="theme" type="button" aria-label="Theme"></button>
+</div>
+</header>
+<div class="status" id="status" role="status"></div>
+<main id="main" tabindex="-1" aria-busy="true"></main>
+<footer class="foot" id="foot"></footer>
 </body>
 </html>
