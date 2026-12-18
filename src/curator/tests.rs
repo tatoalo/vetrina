@@ -86,7 +86,7 @@ fn shelf_answers_keep_only_valid_shelves() {
         { "name": "Snow Days", "titles": [1, 2, 3] },
         { "name": "Their: List", "titles": [1, 2, 3] },
         { "name": "Too Small", "titles": [1, 1, 2, 0, 99] },
-        { "name": "  \"Night / Owls?\" ", "titles": [5, 5, 4, 3, 2, 1, 6] },
+        { "name": "  \"Night / Owls?\" ", "blurb": " \"Films for\n  the small hours.\" ", "titles": [5, 5, 4, 3, 2, 1, 6] },
         { "name": "night owls", "titles": [1, 2, 3] },
         { "name": "", "titles": [1, 2, 3] },
         { "name": "Second", "titles": [1, 2, 3] },
@@ -98,10 +98,12 @@ fn shelf_answers_keep_only_valid_shelves() {
         [
             Proposal {
                 name: "Night Owls".into(),
+                blurb: Some("Films for the small hours.".into()),
                 titles: vec![4, 3, 2, 1],
             },
             Proposal {
                 name: "Second".into(),
+                blurb: None,
                 titles: vec![0, 1, 2],
             },
         ]

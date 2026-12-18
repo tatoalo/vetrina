@@ -132,7 +132,10 @@ impl Client {
                 .begin(&folder, self.scope(), members, until)?;
         }
         let (first, rest) = members.split_at(members.len().min(MEMBER_BATCH));
-        let query = Query::new().with("name", name).list("ids", first);
+        let query = Query::new()
+            .with("name", name)
+            .list("ids", first)
+            .with("isLocked", true);
         let created = match self
             .mutate(
                 format!(
@@ -309,7 +312,7 @@ impl Client {
         }
     }
 
-    async fn settle(&self, id: ItemId, created: Option<Timestamp>) {
+    pub(super) async fn settle(&self, id: ItemId, created: Option<Timestamp>) {
         if self.is_dry_run() {
             return;
         }

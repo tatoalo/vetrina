@@ -3,6 +3,7 @@
 pub mod app;
 pub mod cli;
 pub mod config;
+pub mod covers;
 pub mod curator;
 pub mod http;
 pub mod jellyfin;
@@ -10,6 +11,7 @@ pub mod job;
 pub mod journal;
 mod logging;
 pub mod model;
+pub mod picture;
 pub mod posters;
 pub mod report;
 pub mod schedule;

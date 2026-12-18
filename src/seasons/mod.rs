@@ -12,6 +12,7 @@ use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
+use crate::covers::{self, Face};
 use crate::jellyfin::{Client, Collection, Error, ItemField, Refusal};
 use crate::job::{Context, JobSpec};
 use crate::model::{CollectionId, ItemId, ItemKind, SeasonKey};
@@ -46,6 +47,8 @@ pub struct Season {
     pub key: SeasonKey,
     pub name: String,
     pub hint: Option<String>,
+    #[serde(default)]
+    pub overview: Option<String>,
     #[serde(default)]
     pub window: Option<Window>,
     #[serde(default)]
@@ -324,6 +327,13 @@ impl<'a> Run<'a> {
                     name: name.to_owned(),
                     owned: true,
                 });
+                let text = covers::season_text(season, self.ctx.now().date());
+                let face = Face {
+                    id,
+                    name,
+                    text: Some(&text),
+                };
+                covers::dress_new(self.ctx, &face, &mut self.report).await;
             }
             Err(Error::Refused(Refusal::NameTaken { .. })) => self.refuse_name(key, name),
             Err(error) => self.report.error(format_args!(

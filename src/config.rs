@@ -29,6 +29,8 @@ pub struct Config {
     #[serde(default)]
     pub curator: crate::curator::Config,
     #[serde(default)]
+    pub covers: crate::covers::Config,
+    #[serde(default)]
     pub web: crate::web::Config,
 }
 

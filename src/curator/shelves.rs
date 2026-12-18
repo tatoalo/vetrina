@@ -8,6 +8,7 @@ use tracing::{info, warn};
 
 use super::catalogue::{self, COLUMNS, Fnv};
 use super::llm::{self, Llm, Task};
+use crate::covers::{self, Face};
 use crate::jellyfin::Refusal;
 use crate::job::Context;
 use crate::model::{CollectionId, ItemId, LibraryItem};
@@ -18,6 +19,8 @@ pub(crate) const STATE_FILE: &str = "curator/shelves.json";
 const OVERVIEW_CHARS: usize = 120;
 const NAME_CHARS: usize = 40;
 const NAME_LIMIT: usize = 60;
+const BLURB_CHARS: usize = 140;
+const BLURB_LIMIT: usize = 200;
 const HISTORY: usize = 16;
 const WEEK_SECS: i64 = 7 * 24 * 3600;
 const FOLDER_UNSAFE: [char; 9] = ['"', '<', '>', '|', ':', '*', '?', '\\', '/'];
@@ -36,6 +39,8 @@ pub(crate) struct Shelf {
     pub(crate) id: CollectionId,
     pub(crate) name: String,
     pub(crate) created_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) blurb: Option<String>,
 }
 
 #[derive(Debug)]
@@ -51,6 +56,7 @@ pub(super) struct Rules<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Proposal {
     pub name: String,
+    pub blurb: Option<String>,
     pub titles: Vec<usize>,
 }
 
@@ -154,6 +160,7 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
                         id,
                         name,
                         created_at: Timestamp::now(),
+                        blurb: proposal.blurb,
                     });
                     ctx.state().save(STATE_FILE, &state)?;
                 }
@@ -173,6 +180,14 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
     if created.is_empty() {
         warn!("no new shelf was created; the current shelves stay");
         return Ok(report);
+    }
+    for shelf in &state.incoming {
+        let face = Face {
+            id: shelf.id,
+            name: &shelf.name,
+            text: Some(shelf.blurb.as_deref().unwrap_or_default()),
+        };
+        covers::dress_new(ctx, &face, &mut report).await;
     }
 
     let mut standing = if ctx.dry_run() {
@@ -256,6 +271,7 @@ fn system_prompt(rules: &Rules, language: &str, avoid: &[&str], on_screen: &[&Se
 the rows a streaming service shows such as \"Rainy Day Mysteries\" or \"Feel-Good Family Nights\".
 Rules:
 - Give each shelf a short, catchy name in {language} of at most {NAME_CHARS} characters, without any of these characters: \" < > | : * ? \\ /
+- Give each shelf a blurb: one sentence in {language} of at most {BLURB_CHARS} characters that tells a viewer what the shelf offers.
 - Put between {min} and {max} titles from the catalogue on each shelf, chosen because they truly share its theme.
 - Make the shelves differ from each other: mix moods, settings, eras, subjects and styles rather than plain genres.
 - Refer to titles only by their index.
@@ -293,7 +309,7 @@ and do not fill a shelf mostly with titles that belong on one of them; a single 
     }
     text.push_str(
         "Reply with a single JSON object and nothing else, in this shape:\n\
-{\"shelves\":[{\"name\":\"<shelf name>\",\"titles\":[<index>,<index>]}]}",
+{\"shelves\":[{\"name\":\"<shelf name>\",\"blurb\":\"<one sentence>\",\"titles\":[<index>,<index>]}]}",
     );
     text
 }
@@ -308,9 +324,10 @@ fn schema() -> Value {
                     "type": "object",
                     "properties": {
                         "name": { "type": "string" },
+                        "blurb": { "type": "string" },
                         "titles": { "type": "array", "items": { "type": "integer" } },
                     },
-                    "required": ["name", "titles"],
+                    "required": ["name", "blurb", "titles"],
                     "additionalProperties": false,
                 },
             },
@@ -369,7 +386,16 @@ pub(super) fn read_answer(
             continue;
         }
         names.insert(lower);
-        shelves.push(Proposal { name, titles });
+        let blurb = entry
+            .get("blurb")
+            .and_then(Value::as_str)
+            .map(clean_blurb)
+            .filter(|blurb| !blurb.is_empty());
+        shelves.push(Proposal {
+            name,
+            blurb,
+            titles,
+        });
     }
     if shelves.is_empty() {
         return Err(if problems.is_empty() {
@@ -410,6 +436,23 @@ pub(super) fn clean_name(raw: &str) -> String {
     let cut: String = name.chars().take(NAME_LIMIT).collect();
     match cut.rfind(' ') {
         Some(space) => cut[..space].trim_end().to_owned(),
+        None => cut,
+    }
+}
+
+fn clean_blurb(raw: &str) -> String {
+    let blurb = raw
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let blurb = blurb.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '“' | '”'));
+    if blurb.chars().count() <= BLURB_LIMIT {
+        return blurb.to_owned();
+    }
+    let cut: String = blurb.chars().take(BLURB_LIMIT).collect();
+    match cut.rfind(' ') {
+        Some(space) => format!("{}…", cut[..space].trim_end()),
         None => cut,
     }
 }

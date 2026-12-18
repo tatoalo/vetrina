@@ -3,6 +3,7 @@ mod error;
 mod images;
 mod items;
 mod owned;
+mod record;
 mod scan;
 #[cfg(test)]
 mod tests;
@@ -34,6 +35,7 @@ pub use collections::Collection;
 pub use error::{Error, Refusal};
 pub use images::Image;
 pub use items::{ItemField, Page};
+pub use record::Record;
 pub use scan::Scan;
 pub use types::{Item, ItemSummary, RemoteImage, SystemInfo, VirtualFolder};
 
@@ -278,6 +280,13 @@ impl Client {
         }
     }
 
+    pub(crate) fn unscoped(&self) -> Self {
+        Self {
+            scope: None,
+            ..self.clone()
+        }
+    }
+
     fn scope(&self) -> Option<&str> {
         self.scope.as_deref()
     }
@@ -360,12 +369,16 @@ impl Client {
     }
 
     async fn ensure_owned(&self, id: CollectionId) -> Result<(), Error> {
+        self.owned_item(id).await.map(drop)
+    }
+
+    async fn owned_item(&self, id: CollectionId) -> Result<Option<Item>, Error> {
         if self.is_dry_run() && id.is_placeholder() {
-            return Ok(());
+            return Ok(None);
         }
         let item_id = id.item_id();
         match self.item(item_id).await? {
-            Some(item) if self.owns_item(&item) => Ok(()),
+            Some(item) if self.owns_item(&item) => Ok(Some(item)),
             Some(item) if item.kind == ItemKind::BoxSet => Err(Refusal::NotOwned {
                 id: item_id,
                 name: item.name,

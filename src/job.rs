@@ -191,6 +191,11 @@ pub fn registry(config: &Config) -> anyhow::Result<Vec<Job>> {
             config.curator.enabled,
             crate::curator::jobs(&config.curator),
         ),
+        (
+            "covers",
+            config.covers.enabled,
+            crate::covers::jobs(&config.covers),
+        ),
     ];
     let mut jobs: Vec<Job> = Vec::new();
     for (module, enabled, specs) in modules {
