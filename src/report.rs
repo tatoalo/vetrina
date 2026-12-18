@@ -64,12 +64,14 @@ impl Change {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Report {
+    pub(crate) history: crate::curator::history::History,
     pub job: &'static str,
     pub dry_run: bool,
     pub changes: Vec<Change>,
     pub skipped: u64,
+    pub aside: usize,
     pub errors: Vec<String>,
     pub duration: Duration,
 }
@@ -78,9 +80,11 @@ impl Report {
     pub fn new(job: &'static str, dry_run: bool) -> Self {
         Self {
             job,
+            history: Default::default(),
             dry_run,
             changes: Vec::new(),
             skipped: 0,
+            aside: 0,
             errors: Vec::new(),
             duration: Duration::ZERO,
         }
@@ -107,8 +111,13 @@ impl Report {
     }
 
     pub fn summary(&self) -> String {
+        let aside = if self.aside > 0 {
+            format!(", {} set aside", self.aside)
+        } else {
+            String::new()
+        };
         format!(
-            "{}{}: {} {}, {} skipped, {} {} in {:.1}s",
+            "{}{}: {} {}, {} skipped{aside}, {} {} in {:.1}s",
             self.job,
             if self.dry_run { " (dry run)" } else { "" },
             self.changes.len(),

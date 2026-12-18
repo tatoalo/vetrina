@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120" role="img" aria-label="vetrina">
+ <title>vetrina</title>
+ <style>@media (prefers-color-scheme:dark){#day{display:none}#night{display:inline}}</style>
+ <g id="day">
+ <path fill="#d85132" d="M17 25 6 28Q0 30 2 37L21 109Q23 116 29 114Z"/>
+ <path fill="#25786b" d="M47 11 30 12Q24 13 24.7 20L33 103Q33.5 109 40 108L47 107Q38 105 38.7 97Z"/>
+ <g transform="rotate(6 80 59)">
+ <path fill="#ffc461" d="M48 72V17Q48 11 54 11H106Q112 11 112 17V72Z"/>
+ <circle fill="#e24f26" cx="76" cy="42" r="18"/>
+ <path fill="#103d35" d="M48 59Q63 70 82 59Q99 49 112 50V99Q112 105 106 105H54Q48 105 48 99Z"/>
+ </g></g>
+ <g id="night" display="none">
+ <path fill="#ff8b57" d="M17 25 6 28Q0 30 2 37L21 109Q23 116 29 114Z"/>
+ <path fill="#80bfb3" d="M47 11 30 12Q24 13 24.7 20L33 103Q33.5 109 40 108L47 107Q38 105 38.7 97Z"/>
+ <g transform="rotate(6 80 59)">
+ <path fill="#ffc461" d="M48 72V17Q48 11 54 11H106Q112 11 112 17V72Z"/>
+ <circle fill="#e24f26" cx="76" cy="42" r="18"/>
+ <path fill="#40877a" d="M48 59Q63 70 82 59Q99 49 112 50V99Q112 105 106 105H54Q48 105 48 99Z"/>
+ </g></g>
+</svg>

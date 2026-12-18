@@ -6,6 +6,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::pool::Pool;
+use super::prints::Cache;
 use crate::jellyfin::Image;
 use crate::model::ItemId;
 use crate::state::{StateError, StateStore};
@@ -13,6 +14,7 @@ use crate::state::{StateError, StateStore};
 pub(crate) const ROTATION_FILE: &str = "posters/state.json";
 pub(crate) const POOLS_FILE: &str = "posters/pools.json";
 pub(crate) const ORIGINALS_DIR: &str = "posters/originals";
+pub(crate) const PRINTS_FILE: &str = "posters/prints.json";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Rotation {
@@ -116,6 +118,14 @@ impl<'a> Store<'a> {
 
     pub fn save_pools(&self, pools: &Pools) -> Result<(), StateError> {
         self.save(POOLS_FILE, pools)
+    }
+
+    pub fn prints(&self) -> Result<Cache, StateError> {
+        self.state.load(PRINTS_FILE)
+    }
+
+    pub fn save_prints(&self, cache: &Cache) -> Result<(), StateError> {
+        self.save(PRINTS_FILE, cache)
     }
 
     pub fn has_original(&self, id: ItemId) -> Result<bool, StateError> {

@@ -1,5 +1,6 @@
 mod catalogue;
 mod classify;
+pub(crate) mod history;
 mod llm;
 pub(crate) mod shelves;
 #[cfg(test)]
@@ -26,6 +27,8 @@ pub struct Config {
     pub shelves_schedule: Schedule,
     pub base_url: Option<BaseUrl>,
     pub model: Option<String>,
+    pub image_model: Option<String>,
+    pub image_api: ImageApi,
     pub timeout_secs: u64,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
@@ -38,6 +41,14 @@ pub struct Config {
     pub shelf_language: String,
     pub shelf_catalogue_limit: usize,
     pub headers: Headers,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageApi {
+    #[default]
+    Openrouter,
+    Openai,
 }
 
 const MAX_HEADERS: usize = 16;
@@ -108,6 +119,8 @@ impl Default for Config {
             shelves_schedule: Schedule::parse("30 5 * * 1").expect("default shelves schedule"),
             base_url: None,
             model: None,
+            image_model: None,
+            image_api: ImageApi::default(),
             timeout_secs: 120,
             max_tokens: None,
             temperature: None,
@@ -160,6 +173,13 @@ impl Config {
         if self.shelf_prefix.chars().count() > 40 || self.shelf_prefix.chars().any(char::is_control)
         {
             return Err("`curator.shelf_prefix` must be at most 40 printable characters".into());
+        }
+        if self
+            .image_model
+            .as_ref()
+            .is_some_and(|model| model.trim().is_empty())
+        {
+            return Err("`curator.image_model` must not be empty".into());
         }
         let language = self.shelf_language.trim();
         if language.is_empty() || language.chars().count() > 40 {

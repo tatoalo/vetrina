@@ -2,6 +2,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::curator::history::History;
 use crate::model::ItemId;
 use crate::report::{Report, Swap};
 use crate::state::StateStore;
@@ -10,6 +11,7 @@ pub const JOURNAL_FILE: &str = "journal.json";
 pub const MAX_RUNS: usize = 500;
 pub const MAX_CHANGES: usize = 250;
 pub const MAX_KEPT_CHANGES: usize = 10_000;
+const MAX_KEPT_HISTORY: usize = 10_000;
 pub const MAX_ERRORS: usize = 20;
 const MAX_TEXT: usize = 500;
 
@@ -29,6 +31,8 @@ pub struct Journal {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
+    #[serde(default, skip_serializing_if = "History::empty")]
+    pub(crate) history: History,
     pub job: String,
     pub started: Timestamp,
     pub millis: u64,
@@ -39,6 +43,8 @@ pub struct Run {
     pub changed: usize,
     #[serde(default)]
     pub skipped: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub aside: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<Entry>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -71,12 +77,14 @@ impl Run {
         let text = |value: &str| -> String { clean(value).chars().take(MAX_TEXT).collect() };
         Self {
             job: report.job.to_owned(),
+            history: report.history.bounded(text),
             started,
             millis: u64::try_from(report.duration.as_millis()).unwrap_or(u64::MAX),
             dry_run: report.dry_run,
             trigger,
             changed: report.changes.len(),
             skipped: report.skipped,
+            aside: report.aside,
             changes: report
                 .changes
                 .iter()
@@ -113,6 +121,20 @@ impl Journal {
             oldest += 1;
         }
         self.runs.drain(..oldest);
+
+        // Trim older curator details independently. Keep each run's activity and
+        // errors, and leave an explicit count when its detail has expired.
+        let mut remaining = MAX_KEPT_HISTORY;
+        for run in self.runs.iter_mut().rev() {
+            let count = run.history.len();
+            if count > remaining {
+                run.history = History {
+                    cut: run.history.cut + count,
+                    ..History::default()
+                };
+            }
+            remaining = remaining.saturating_sub(count);
+        }
     }
 }
 
@@ -151,6 +173,50 @@ mod tests {
     use crate::report::{Change, Report};
     use crate::state::StateStore;
     use crate::testkit::TempDir;
+
+    #[test]
+    fn heavy_reviews_expire_details_without_evicting_activity() {
+        use crate::curator::history::{Review, Score};
+        use crate::model::ItemId;
+
+        let mut report = Report::new("curator.classify", false);
+        report.change(Change::new("classify", "winter"));
+        report.history.review = Some(Review {
+            revision: Timestamp::UNIX_EPOCH,
+            model: "local".into(),
+            evaluated: 250,
+            pending: 0,
+            scores: vec![
+                Score {
+                    item: ItemId::parse(crate::testkit::MOVIE_A).expect("id"),
+                    name: "Alpha".into(),
+                    key: "winter".parse().expect("season"),
+                    before: None,
+                    after: Some(0.9),
+                };
+                MAX_CHANGES
+            ],
+        });
+        let run = Run::new(
+            &report,
+            Timestamp::UNIX_EPOCH,
+            Trigger::Scheduled,
+            str::to_owned,
+        );
+        let mut journal = Journal::default();
+        let limit = super::MAX_KEPT_HISTORY / MAX_CHANGES;
+        for _ in 0..limit + 2 {
+            journal.push(run.clone());
+        }
+        assert_eq!(journal.runs.len(), limit + 2);
+        assert!(journal.runs.iter().all(|run| run.changes.len() == 1));
+        assert_eq!(journal.runs[2].history.len(), MAX_CHANGES);
+        let old: Run =
+            serde_json::from_slice(&serde_json::to_vec(&journal.runs[0]).expect("encode"))
+                .expect("decode");
+        assert_eq!(old.history.cut, MAX_CHANGES);
+        assert!(old.history.review.is_none());
+    }
 
     #[test]
     fn the_journal_stays_bounded() {

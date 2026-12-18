@@ -18,6 +18,8 @@ pub struct Config {
     pub pool_refresh_days: u32,
     #[serde(deserialize_with = "languages")]
     pub languages: Vec<String>,
+    #[serde(deserialize_with = "priority")]
+    pub provider_priority: Vec<String>,
     #[serde(deserialize_with = "within::<_, 0, 10000>")]
     pub min_width: u32,
     #[serde(deserialize_with = "skip_tag")]
@@ -34,6 +36,7 @@ impl Default for Config {
             pool_size: 8,
             pool_refresh_days: 30,
             languages: vec!["en".into(), String::new()],
+            provider_priority: vec!["Fanart".into()],
             min_width: 600,
             skip_tag: "vetrina-skip".into(),
         }
@@ -51,6 +54,23 @@ fn within<'de, D: Deserializer<'de>, const MIN: u32, const MAX: u32>(
             "is {value}, expected {MIN} to {MAX}"
         )))
     }
+}
+
+fn priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let mut names: Vec<String> = Vec::new();
+    for provider in Vec::<String>::deserialize(deserializer)? {
+        let name = provider.trim();
+        if name.is_empty()
+            || name.chars().any(char::is_control)
+            || names.iter().any(|known| known.eq_ignore_ascii_case(name))
+        {
+            return Err(de::Error::custom(
+                "expected distinct, non-empty provider names",
+            ));
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
 }
 
 fn languages<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {

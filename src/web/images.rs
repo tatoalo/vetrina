@@ -1,23 +1,19 @@
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 
 use super::{Body, Fault, Web, param};
 use crate::model::{CollectionId, ImageType, ItemId};
+use crate::posters::generated;
 use crate::posters::store::Store;
+pub(super) use crate::remote::small;
+use crate::remote::{fetch, image_type};
 use crate::report::describe;
 
 const WIDTHS: [u32; 3] = [160, 320, 640];
 const DEFAULT_WIDTH: u32 = 320;
 const IMAGE_LIMIT: usize = 8 << 20;
-const IMAGE_TYPES: [&str; 5] = [
-    "image/jpeg",
-    "image/png",
-    "image/webp",
-    "image/gif",
-    "image/avif",
-];
 const TAGGED_CACHE: &str = "private, max-age=31536000, immutable";
 const UNTAGGED_CACHE: &str = "private, max-age=300";
 const ORIGINAL_CACHE: &str = "private, max-age=86400";
@@ -81,6 +77,17 @@ pub(super) async fn remote(web: &Web, key: &str, query: &str) -> Result<Response
     let key = u64::from_str_radix(key, 16).map_err(|_| Fault::NotFound)?;
     let snap = web.snapshot().await?;
     let known = snap.remote(key).ok_or(Fault::NotFound)?;
+    if let Some(local) = known.url.strip_prefix(generated::PREFIX) {
+        let (id, _) = local.split_once(':').ok_or(Fault::NotFound)?;
+        let image = generated::read(
+            &web.state,
+            snap.artwork.as_ref().map_err(Fault::state)?,
+            super::item_id(id)?,
+            &known.url,
+        )
+        .map_err(|_| Fault::NotFound)?;
+        return respond("image/jpeg", image.bytes, REMOTE_CACHE);
+    }
     let url = if param(query, "full") == Some("1") {
         known.url.clone()
     } else {
@@ -90,62 +97,10 @@ pub(super) async fn remote(web: &Web, key: &str, query: &str) -> Result<Response
             .or_else(|| small(&known.url))
             .unwrap_or_else(|| known.url.clone())
     };
-    let (content_type, bytes) = fetch(&web.remote, &url).await?;
-    respond(&content_type, bytes, REMOTE_CACHE)
-}
-
-pub(super) fn small(url: &str) -> Option<String> {
-    let mut parsed = reqwest::Url::parse(url).ok()?;
-    let path = match parsed.host_str()? {
-        "image.tmdb.org" => format!(
-            "/t/p/w500/{}",
-            parsed.path().strip_prefix("/t/p/original/")?
-        ),
-        "assets.fanart.tv" => format!("/bigpreview/{}", parsed.path().strip_prefix("/fanart/")?),
-        _ => return None,
-    };
-    parsed.set_path(&path);
-    Some(parsed.into())
-}
-
-async fn fetch(client: &reqwest::Client, url: &str) -> Result<(String, Bytes), Fault> {
-    let url = reqwest::Url::parse(url)
-        .ok()
-        .filter(|url| url.scheme() == "https")
-        .ok_or_else(|| Fault::Upstream("vetrina fetches posters only over https".into()))?;
-    let failed = |error: reqwest::Error| {
-        Fault::Upstream(format!(
-            "cannot fetch the poster: {}",
-            describe(&error.without_url())
-        ))
-    };
-    let mut response = client.get(url).send().await.map_err(failed)?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(Fault::Upstream(format!(
-            "the poster's host answered {status}"
-        )));
-    }
-    let content_type = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(image_type)
-        .ok_or_else(|| Fault::Upstream("the poster's host did not answer with an image".into()))?;
-    if response
-        .content_length()
-        .is_some_and(|length| usize::try_from(length).map_or(true, |length| length > IMAGE_LIMIT))
-    {
-        return Err(too_large());
-    }
-    let mut body = BytesMut::new();
-    while let Some(chunk) = response.chunk().await.map_err(failed)? {
-        if body.len() + chunk.len() > IMAGE_LIMIT {
-            return Err(too_large());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok((content_type.to_owned(), body.freeze()))
+    let (content_type, bytes) = fetch(&web.remote, &url, IMAGE_LIMIT)
+        .await
+        .map_err(|error| Fault::Upstream(error.to_string()))?;
+    respond(content_type, bytes, REMOTE_CACHE)
 }
 
 fn too_large() -> Fault {
@@ -153,14 +108,6 @@ fn too_large() -> Fault {
         "the poster is larger than {} MiB",
         IMAGE_LIMIT >> 20
     ))
-}
-
-fn image_type(content_type: &str) -> Option<&'static str> {
-    let essence = content_type.split(';').next()?.trim();
-    IMAGE_TYPES
-        .iter()
-        .find(|known| known.eq_ignore_ascii_case(essence))
-        .copied()
 }
 
 fn respond(content_type: &str, bytes: Bytes, cache: &'static str) -> Result<Response<Body>, Fault> {

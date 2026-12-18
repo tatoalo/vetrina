@@ -32,6 +32,7 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub query: String,
+    pub body: Vec<u8>,
 }
 
 impl Request {
@@ -132,6 +133,7 @@ async fn serve(mut stream: TcpStream, handler: &Handler, log: &Mutex<Vec<Request
         if read == 0 {
             break;
         }
+        buffer.extend_from_slice(&chunk[..read]);
         body_len += read;
     }
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
@@ -139,6 +141,7 @@ async fn serve(mut stream: TcpStream, handler: &Handler, log: &Mutex<Vec<Request
         method,
         path: path.to_owned(),
         query: query.to_owned(),
+        body: buffer[head_end..].to_vec(),
     };
     let reply = handler(&request);
     log.lock().ok()?.push(request);

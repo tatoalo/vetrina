@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::covers::{self, Face};
+use crate::curator::history::{Effect, Outcome, Rules};
 use crate::jellyfin::{Client, Collection, Error, ItemField, Refusal};
 use crate::job::{Context, JobSpec};
+use crate::journal::{JOURNAL_FILE, Journal};
 use crate::model::{CollectionId, ItemId, ItemKind, SeasonKey};
 use crate::report::{Change, Report, describe};
 use crate::schedule::Schedule;
@@ -100,6 +102,50 @@ struct Run<'a> {
     report: Report,
     recorded: BTreeMap<SeasonKey, Recorded>,
     existing: Vec<Collection>,
+    sync: Membership,
+}
+
+#[derive(Default)]
+struct Membership {
+    previous: Option<BTreeSet<ItemId>>,
+    created: bool,
+    added: bool,
+    removed: bool,
+    attempted: Option<Outcome>,
+}
+
+impl Membership {
+    fn outcome(
+        &self,
+        id: ItemId,
+        desired: bool,
+        enough: bool,
+        errors: bool,
+    ) -> (Option<bool>, Outcome) {
+        use Outcome::*;
+        let previous = self.previous.as_ref().map(|set| set.contains(&id));
+        let outcome = match previous {
+            _ if self.created => {
+                if desired {
+                    Added
+                } else {
+                    Outside
+                }
+            }
+            Some(true) if desired => AlreadyIn,
+            Some(false) if !desired => Outside,
+            Some(true) if self.removed => Removed,
+            Some(false) if self.added => Added,
+            Some(true) if self.attempted == Some(Removed) => Failed,
+            Some(false) if self.attempted == Some(Added) => Failed,
+            Some(_) => Deferred,
+            None if self.attempted == Some(Added) && desired => Failed,
+            None if errors => Unconfirmed,
+            None if !enough => BelowMinimum,
+            None => Unconfirmed,
+        };
+        (previous, outcome)
+    }
 }
 
 async fn run(ctx: &Context, mdblist_api: &str) -> anyhow::Result<Report> {
@@ -109,6 +155,7 @@ async fn run(ctx: &Context, mdblist_api: &str) -> anyhow::Result<Report> {
         report: ctx.report(),
         recorded: ctx.state().load(COLLECTIONS_FILE)?,
         existing: Vec::new(),
+        sync: Membership::default(),
     };
     if let Err(error) = run.sync(mdblist_api).await {
         run.report.error(describe(&error));
@@ -203,12 +250,69 @@ impl<'a> Run<'a> {
                 return Ok(());
             }
         }
+        // Only link the exact published revision. Missing history must never block a sync.
+        let revision = verdicts.ok().flatten().map(|v| v.generated_at);
+        let mut tracked = BTreeMap::<SeasonKey, BTreeMap<ItemId, Rules>>::new();
+        if let Some(at) = revision
+            && let Ok(journal) = ctx.state().load::<Journal>(JOURNAL_FILE)
+        {
+            for run in journal.runs.into_iter().filter(|r| !r.dry_run) {
+                if let Some(review) = run.history.review
+                    && review.revision == at
+                {
+                    for score in review.scores {
+                        tracked
+                            .entry(score.key)
+                            .or_default()
+                            .insert(score.item, Rules::default());
+                    }
+                }
+                for effect in run.history.effects {
+                    if effect.revision == at
+                        && !matches!(
+                            effect.outcome,
+                            Outcome::Failed | Outcome::Deferred | Outcome::Unconfirmed
+                        )
+                        && let Some(items) = tracked.get_mut(&effect.key)
+                    {
+                        items.remove(&effect.item);
+                    }
+                }
+            }
+        }
+        let present: BTreeSet<_> = library.iter().map(Entry::id).collect();
         for (season, matcher) in ready {
             if ctx.cancelled() {
                 return Ok(());
             }
-            let members = matcher.members(&library);
-            self.reconcile(season, &members).await?;
+            let mut watched = tracked.remove(&season.key).unwrap_or_default();
+            let members = matcher.members(&library, &mut watched);
+            self.sync = Membership::default();
+            let errors = self.report.errors.len();
+            let result = self.reconcile(season, &members).await;
+            if let Some(revision) = revision {
+                for (item, rules) in watched {
+                    if !present.contains(&item) {
+                        continue;
+                    }
+                    let (previous, outcome) = self.sync.outcome(
+                        item,
+                        rules.qualifies(),
+                        members.len() >= config.min_items.get(),
+                        result.is_err() || self.report.errors.len() > errors,
+                    );
+                    self.report.history.effects.push(Effect {
+                        revision,
+                        key: season.key.clone(),
+                        item,
+                        rules,
+                        previous,
+                        outcome,
+                        threshold: config.min_confidence,
+                    });
+                }
+            }
+            result?;
         }
         Ok(())
     }
@@ -314,8 +418,10 @@ impl<'a> Run<'a> {
             None => {}
         }
         let ids: Vec<ItemId> = members.iter().copied().collect();
+        self.sync.attempted = Some(Outcome::Added);
         match self.ctx.jellyfin().create_collection(name, &ids).await {
             Ok(id) => {
+                self.sync.created = true;
                 let mut change = Change::new("create", name).detail(counted(key, ids.len()));
                 if !id.is_placeholder() {
                     change = change.item(id.item_id());
@@ -360,7 +466,9 @@ impl<'a> Run<'a> {
         };
         let add: Vec<ItemId> = members.difference(&current).copied().collect();
         let remove: Vec<ItemId> = current.difference(members).copied().collect();
+        self.sync.previous = Some(current);
         if !add.is_empty() {
+            self.sync.attempted = Some(Outcome::Added);
             if let Err(error) = jellyfin.add_to_collection(id, &add).await {
                 self.report.error(format_args!(
                     "season {key}: cannot add to the collection \"{name}\": {}",
@@ -368,6 +476,7 @@ impl<'a> Run<'a> {
                 ));
                 return;
             }
+            self.sync.added = true;
             self.report.change(
                 Change::new("add", name)
                     .item(id.item_id())
@@ -375,6 +484,7 @@ impl<'a> Run<'a> {
             );
         }
         if !remove.is_empty() {
+            self.sync.attempted = Some(Outcome::Removed);
             if let Err(error) = jellyfin.remove_from_collection(id, &remove).await {
                 self.report.error(format_args!(
                     "season {key}: cannot remove from the collection \"{name}\": {}",
@@ -382,6 +492,7 @@ impl<'a> Run<'a> {
                 ));
                 return;
             }
+            self.sync.removed = true;
             self.report.change(
                 Change::new("remove", name)
                     .item(id.item_id())

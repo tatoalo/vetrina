@@ -13,6 +13,7 @@ mod logging;
 pub mod model;
 pub mod picture;
 pub mod posters;
+pub(crate) mod remote;
 pub mod report;
 pub mod schedule;
 pub mod scheduler;

@@ -34,8 +34,12 @@ pub(crate) struct State {
     pub(crate) history: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Shelf {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) titles: Option<Vec<ItemId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
     pub(crate) id: CollectionId,
     pub(crate) name: String,
     pub(crate) created_at: Timestamp,
@@ -152,16 +156,27 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
         let members: Vec<ItemId> = proposal.titles.iter().map(|&at| sample[at].id).collect();
         match ctx.jellyfin().create_collection(&name, &members).await {
             Ok(id) => {
-                report.change(
-                    Change::new("create", &name).detail(format!("{} titles", members.len())),
-                );
+                let change =
+                    Change::new("create", &name).detail(format!("{} titles", members.len()));
+                report.change(if id.is_placeholder() {
+                    change
+                } else {
+                    change.item(id.item_id())
+                });
+                let shelf = Shelf {
+                    id,
+                    name,
+                    created_at: Timestamp::now(),
+                    blurb: proposal.blurb,
+                    titles: Some(members),
+                    model: Some(llm.model().to_owned()),
+                };
+                report.history.shelves.push(super::history::ShelfEvent {
+                    retired: false,
+                    shelf: shelf.clone(),
+                });
                 if !ctx.dry_run() {
-                    state.incoming.push(Shelf {
-                        id,
-                        name,
-                        created_at: Timestamp::now(),
-                        blurb: proposal.blurb,
-                    });
+                    state.incoming.push(shelf);
                     ctx.state().save(STATE_FILE, &state)?;
                 }
                 created.push(proposal.name);
@@ -223,7 +238,13 @@ pub(super) async fn run(ctx: &Context) -> anyhow::Result<Report> {
             continue;
         }
         match ctx.jellyfin().delete_collection(shelf.id).await {
-            Ok(()) => report.change(Change::new("delete", &shelf.name)),
+            Ok(()) => {
+                report.change(Change::new("delete", &shelf.name));
+                report.history.shelves.push(super::history::ShelfEvent {
+                    retired: true,
+                    shelf,
+                });
+            }
             Err(error) if error.refusal().is_some() => report.error(format_args!(
                 "cannot delete the old shelf \"{}\", delete it by hand: {error}",
                 shelf.name

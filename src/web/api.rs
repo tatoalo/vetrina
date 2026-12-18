@@ -11,7 +11,7 @@ use crate::jellyfin::ItemSummary;
 use crate::journal::{Entry as Logged, Journal, Run};
 use crate::model::{CollectionId, ItemId};
 use crate::posters::Title;
-use crate::posters::plan::{Calendar, Night, Outlook, Readiness};
+use crate::posters::plan::{Calendar, Night, Outlook, Readiness, choose};
 use crate::posters::pool::{Pool, Poster};
 use crate::posters::store::{Entry, Rotation};
 use crate::schedule::Schedule;
@@ -30,7 +30,8 @@ const STATES: [&str; 6] = [
     "failed",
     "no_poster",
 ];
-const PROVIDER_HOSTS: [(&str, &str); 3] = [
+const PROVIDER_HOSTS: [(&str, &str); 4] = [
+    ("movieposterdb.com", "MoviePosterDB"),
     ("tmdb.org", "TheMovieDb"),
     ("fanart.tv", "Fanart"),
     ("thetvdb.com", "TheTVDB"),
@@ -203,7 +204,6 @@ pub(super) async fn overview(web: &Web) -> Result<Value, Fault> {
     let due = nights.as_ref().and_then(|nights| {
         let night = nights.first()?;
         let catalogue = catalogue?;
-        let calendar = Calendar::on(night.at, view.tz);
         let titles: Vec<Value> = night
             .picks
             .iter()
@@ -211,14 +211,10 @@ pub(super) async fn overview(web: &Web) -> Result<Value, Fault> {
                 let title = catalogue.titles.get(index)?;
                 let about = catalogue.about.get(index)?;
                 let entry = rotation.items.get(&title.id);
-                let current = entry.and_then(|entry| entry.url.as_deref());
                 let pool = snap.usable_pools().get(&title.id);
                 let next = pool
-                    .filter(|pool| {
-                        Readiness::of(Some(pool), &calendar, config.pool_refresh_days)
-                            == Readiness::Ready
-                    })
-                    .and_then(|pool| pool.next(current));
+                    .filter(|_| ready == Readiness::Ready)
+                    .and_then(|pool| choose(pool, entry, title.tag.as_deref()));
                 Some(json!({
                     "id": title.id,
                     "name": about.name,
@@ -270,11 +266,15 @@ pub(super) async fn overview(web: &Web) -> Result<Value, Fault> {
         .collect();
 
     Ok(json!({
+        "generation": super::studio::settings(web)?,
         "version": crate::VERSION,
         "now": view.at(view.now.timestamp()),
         "timezone": web.config.timezone.name(),
         "dry_run": web.dry_run,
         "actions": web.actions,
+        "curator": web.config.curator.enabled && (web.config.curator.classify_enabled || web.config.curator.shelves_enabled),
+        "classify": web.config.curator.enabled && web.config.curator.classify_enabled,
+        "shelves": web.config.curator.enabled && web.config.curator.shelves_enabled,
         "jellyfin": view.jellyfin(),
         "heartbeat_secs": crate::state::heartbeat_age(web.state.dir()).ok().map(|age| age.as_secs()),
         "jobs": jobs,
@@ -292,14 +292,19 @@ pub(super) async fn overview(web: &Web) -> Result<Value, Fault> {
                 "bytes": originals.values().fold(0u64, |total, size| total.saturating_add(*size)),
             },
             "cooldown_days": config.cooldown_days,
+            "changed_today": rotation.items.values().filter(|entry|entry.changed.is_some_and(|at|at.to_zoned_datetime(view.tz.clone()).date()==view.now.date())).count(),
             "max_per_run": config.max_per_run,
             "pool_size": config.pool_size,
             "languages": config.languages,
+            "provider_priority": snap.priority,
+            "provider_defaults": config.provider_priority,
+            "providers": snap.providers(config),
             "pools_current": snap.pools_current(),
         },
         "mix": {
             "on_display": mix(shown.into_iter()),
             "pools": mix(in_pools),
+            "aside": snap.pools().values().map(|pool| pool.aside.len()).sum::<usize>(),
         },
         "recent": recent,
         "due": due,
@@ -362,7 +367,7 @@ pub(super) async fn seasons(web: &Web) -> Result<Value, Fault> {
     }))
 }
 
-pub(super) async fn curator(web: &Web) -> Result<Value, Fault> {
+pub(super) async fn curator(web: &Web, query: &str) -> Result<Value, Fault> {
     let snap = web.snapshot().await?;
     let live = web.live(&snap).await;
     let view = view(web, &snap, &live);
@@ -375,9 +380,10 @@ pub(super) async fn curator(web: &Web) -> Result<Value, Fault> {
         .map(|shelf| {
             json!({
                 "id": shelf.id,
+                "model": shelf.model,
                 "name": shelf.name,
                 "created_at": view.at(shelf.created_at),
-                "overview": view.face(shelf.id).and_then(|face| face.overview.as_deref()),
+                "overview": view.face(shelf.id).and_then(|face| face.overview.as_deref()).or(shelf.blurb.as_deref()),
                 "tag": view.face(shelf.id).and_then(|face| face.tag.as_deref()),
                 "members": view.roster(shelf.id),
             })
@@ -414,6 +420,8 @@ pub(super) async fn curator(web: &Web) -> Result<Value, Fault> {
         "classification": classification,
         "shelves": current,
         "past": past,
+        "history": decisions(&view, snap.journal()?, query, None),
+        "threshold": rounded(web.config.seasons.min_confidence),
         "jellyfin": view.jellyfin(),
     }))
 }
@@ -509,41 +517,55 @@ pub(super) async fn title(web: &Web, id: ItemId) -> Result<Value, Fault> {
     let current = entry
         .filter(|entry| entry.kept.is_none())
         .and_then(|entry| entry.url.as_deref());
-    let pool = snap.pools().get(&id).map(|pool| {
+    let pool_ref = snap.pools().get(&id);
+    let pool = pool_ref.map(|pool| {
         let usable = snap.usable_pools().contains_key(&id)
             && Readiness::of(Some(pool), &calendar, config.pool_refresh_days) == Readiness::Ready;
-        let next = pool.next(current).filter(|_| usable && rotates);
+        let tag = known.and_then(|(title, _)| title.tag.as_deref());
+        let next = choose(pool, entry, tag).filter(|_| usable && rotates);
+        let local = snap
+            .artwork
+            .as_ref()
+            .ok()
+            .and_then(|art| art.get(&id))
+            .and_then(Option::as_ref);
         let posters: Vec<Value> = pool
             .posters
             .iter()
             .enumerate()
             .map(|(at, poster)| {
                 let mut shown = pooled(poster);
-                if let Some(fields) = shown.as_object_mut() {
-                    fields.insert(
-                        "on_display".into(),
-                        (current == Some(poster.url.as_str())).into(),
-                    );
-                    fields.insert(
-                        "next_try".into(),
-                        next.is_some_and(|next| next.url == poster.url).into(),
-                    );
-                    fields.insert(
-                        "jellyfin_pick".into(),
-                        (pool.jellyfin_pick == Some(at)).into(),
-                    );
+                if let Some(print) = local.filter(|print| poster.url == print.url(id)) {
+                    shown["generated"] = json!({
+                        "model": print.model, "created": view.at(print.created),
+                        "withdraw": (web.actions && !web.dry_run).then_some(&print.key)
+                    });
                 }
+                shown["on_display"] = (current == Some(poster.url.as_str())).into();
+                shown["next_try"] = next.is_some_and(|next| next.url == poster.url).into();
+                shown["jellyfin_pick"] = (pool.jellyfin_pick == Some(at)).into();
+                shown
+            })
+            .collect();
+        let aside: Vec<Value> = pool
+            .aside
+            .iter()
+            .map(|aside| {
+                let mut shown = pooled(&aside.poster);
+                shown["on_display"] = (current == Some(aside.poster.url.as_str())).into();
+                shown["alike"] = key_text(&aside.alike).into();
+                shown["distance"] = rounded(aside.distance).into();
                 shown
             })
             .collect();
         json!({
-            "fetched": view.at(pool.fetched),
+            "fetched": (pool.fetched != Timestamp::UNIX_EPOCH).then(|| view.at(pool.fetched)),
             "usable": usable,
             "posters": posters,
+            "aside": aside,
         })
     });
 
-    let pool_ref = snap.pools().get(&id);
     let history: Vec<Value> = journal
         .runs
         .iter()
@@ -614,6 +636,9 @@ pub(super) async fn title(web: &Web, id: ItemId) -> Result<Value, Fault> {
             json!({ "saved": saved.is_some(), "bytes": saved }),
         );
         fields.insert("history".into(), history.into());
+        if web.config.curator.enabled && web.config.curator.classify_enabled {
+            fields.insert("decisions".into(), decisions(&view, journal, "", Some(id)));
+        }
         fields.insert("seasons".into(), seasons.into());
         fields.insert("shelves".into(), on_shelves.into());
         fields.insert("jellyfin".into(), view.jellyfin());
@@ -630,6 +655,7 @@ fn run_json(run: &Run, snap: &Snapshot, web: &Web, full: bool) -> Value {
         "trigger": run.trigger,
         "changed": run.changed,
         "skipped": run.skipped,
+        "aside": run.aside,
         "errors": run.errors.len().saturating_add(run.errors_cut),
     });
     if full && let Some(fields) = value.as_object_mut() {
@@ -639,7 +665,12 @@ fn run_json(run: &Run, snap: &Snapshot, web: &Web, full: bool) -> Value {
             .map(|change| change_json(change, snap))
             .collect();
         fields.insert("changes".into(), changes.into());
+        if let Some(review) = &run.history.review {
+            fields.insert("evaluated".into(), review.evaluated.into());
+            fields.insert("pending".into(), review.pending.into());
+        }
         fields.insert("cut".into(), run.cut.into());
+        fields.insert("history_cut".into(), run.history.cut.into());
         let errors: Vec<String> = run
             .errors
             .iter()
@@ -654,9 +685,26 @@ fn run_json(run: &Run, snap: &Snapshot, web: &Web, full: bool) -> Value {
 fn change_json(change: &Logged, snap: &Snapshot) -> Value {
     let swap = change.swap.as_ref();
     let pool = change.item.and_then(|id| snap.pools().get(&id));
+    let season = change.item.and_then(|id| {
+        snap.collections()
+            .ok()?
+            .iter()
+            .find(|(_, s)| s.id.item_id() == id)
+            .map(|(key, _)| key)
+    });
+    let shelf = change.item.and_then(|id| {
+        snap.shelves()
+            .ok()?
+            .current
+            .iter()
+            .find(|s| s.id.item_id() == id)
+            .map(|s| s.id)
+    });
     json!({
         "action": change.action,
         "subject": change.subject,
+        "season":season,
+        "shelf":shelf,
         "item": change.item,
         "detail": change.detail,
         "poster": swap.map(|swap| past(&swap.to, pool)),
@@ -772,20 +820,19 @@ fn pooled(poster: &Poster) -> Value {
 }
 
 fn past(url: &str, pool: Option<&Pool>) -> Value {
-    pool.and_then(|pool| pool.posters.iter().find(|poster| poster.url == url))
-        .map_or_else(
-            || {
-                json!({
-                    "key": key_text(url),
-                    "provider": guess_provider(url),
-                    "language": null,
-                    "width": null,
-                    "height": null,
-                    "picture": true,
-                })
-            },
-            pooled,
-        )
+    pool.and_then(|pool| pool.find(url)).map_or_else(
+        || {
+            json!({
+                "key": key_text(url),
+                "provider": guess_provider(url),
+                "language": null,
+                "width": null,
+                "height": null,
+                "picture": true,
+            })
+        },
+        pooled,
+    )
 }
 
 fn replaced(from: Option<&str>, pool: Option<&Pool>) -> Value {
@@ -818,16 +865,16 @@ fn on_display<'a>(
     let Some(url) = entry.url.as_deref().filter(|_| entry.changed.is_some()) else {
         return ("original", "original");
     };
-    match pools
-        .get(&id)
-        .and_then(|pool| pool.posters.iter().find(|poster| poster.url == url))
-    {
+    match pools.get(&id).and_then(|pool| pool.find(url)) {
         Some(poster) => (poster.provider.as_str(), poster.language.as_str()),
         None => (guess_provider(url).unwrap_or("unknown"), "unknown"),
     }
 }
 
 fn guess_provider(url: &str) -> Option<&'static str> {
+    if url.starts_with(crate::posters::generated::PREFIX) {
+        return Some("Generated");
+    }
     let parsed = reqwest::Url::parse(url).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
     PROVIDER_HOSTS
@@ -849,4 +896,125 @@ fn mix<'a>(posters: impl Iterator<Item = (&'a str, &'a str)>) -> Value {
         *languages.entry(language).or_default() += 1;
     }
     json!({ "providers": providers, "languages": languages })
+}
+
+// Build one index for the page, including later syncs outside its date range.
+fn decisions(view: &View<'_>, journal: &Journal, query: &str, title: Option<ItemId>) -> Value {
+    let mut effects = HashMap::new();
+    for run in &journal.runs {
+        for effect in &run.history.effects {
+            let key = (effect.revision, effect.item, &effect.key);
+            if !run.dry_run || !effects.contains_key(&key) {
+                effects.insert(key, (run, effect));
+            }
+        }
+    }
+    let offset = param(query, "offset")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_default();
+    let limit = 12;
+    let mut total = 0;
+    let mut rows = Vec::new();
+    let cfg = &view.web.config.curator;
+    let job = param(query, "job");
+    let mut expired = false;
+    for run in journal.runs.iter().rev() {
+        if job.is_some_and(|job| job != run.job) {
+            continue;
+        }
+        let history = &run.history;
+        if history.cut > 0 && history.len() == 0 && run.job.starts_with("curator.") {
+            expired = true;
+        }
+        let review = history.review.as_ref().filter(|_| cfg.classify_enabled);
+        let shelves = cfg.shelves_enabled && !history.shelves.is_empty() && title.is_none();
+        if !shelves
+            && !review.is_some_and(|r| title.is_none_or(|id| r.scores.iter().any(|s| s.item == id)))
+        {
+            continue;
+        }
+        total += 1;
+        if total <= offset || rows.len() == limit {
+            continue;
+        }
+        let mut scores = Vec::new();
+        if let Some(review) = review {
+            for score in &review.scores {
+                if title.is_some_and(|id| id != score.item) {
+                    continue;
+                }
+                let info = view.catalogue().and_then(|cat| cat.get(score.item));
+                let effect = effects
+                    .get(&(review.revision, score.item, &score.key))
+                    .filter(|_| !run.dry_run)
+                    .map(|(sync, e)| {
+                        json!({
+                            "at": view.at(sync.started),
+                            "dry_run": sync.dry_run,
+                            "threshold": rounded(e.threshold),
+                            "rules": e.rules,
+                            "previous": e.previous,
+                            "outcome": e.outcome,
+                        })
+                    });
+                scores.push(json!({
+                    "item": score.item,
+                    "name": score.name,
+                    "key": score.key,
+                    "before": score.before.map(rounded),
+                    "after": score.after.map(rounded),
+                    "effect": effect,
+                    "tag": info.and_then(|(title, _)| title.tag.as_ref()),
+                }));
+            }
+        }
+        let mut lineup = Vec::new();
+        for event in &history.shelves {
+            let shelf = &event.shelf;
+            let titles = shelf.titles.as_ref().map(|ids| {
+                ids.iter()
+                    .map(|id| {
+                        let info = view.catalogue().and_then(|cat| cat.get(*id));
+                        json!({
+                            "id": id,
+                            "name": info.map(|(_, about)| &about.name),
+                            "tag": info.and_then(|(title, _)| title.tag.as_ref()),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+            lineup.push(json!({
+                "retired": event.retired,
+                "id": shelf.id,
+                "name": shelf.name,
+                "created": view.at(shelf.created_at),
+                "blurb": shelf.blurb,
+                "model": shelf.model,
+                "titles": titles,
+            }));
+        }
+        let current = !run.dry_run
+            && review.is_some_and(|r| {
+                view.snap
+                    .verdicts()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v.generated_at == r.revision)
+            });
+        rows.push(json!({
+            "at": view.at(run.started),
+            "dry_run": run.dry_run,
+            "job": run.job,
+            "errors": run.errors.len() + run.errors_cut,
+            "cut": history.cut,
+            "current": current,
+            "revision": review.map(|r| view.at(r.revision)),
+            "evaluated": review.map(|r| r.evaluated),
+            "model": review.map(|r| &r.model),
+            "pending": review.map(|r| r.pending),
+            "scores": scores,
+            "shelves": lineup,
+        }));
+    }
+    json!({"runs":rows,"offset":offset,"total":total,"limit":limit,"expired":expired})
 }

@@ -1,16 +1,19 @@
-# vetrina
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="src/web/assets/logo-dark.svg">
+  <img src="src/web/assets/logo-light.svg" alt="vetrina" width="300">
+</picture>
 
 vetrina keeps a Jellyfin 12 library looking alive. It runs as a small scheduler in its own container and talks to Jellyfin only through its REST API.
 
-![The dashboard page of one title](docs/dashboard.webp)
+[![Vetrina’s Window shows recent library changes and compares current posters with the next rotation in Up Next](docs/dashboard.webp)](docs/dashboard.webp)
 
 ## What it does
 
-- Rotating posters: each movie and series gets a pool of alternative posters from Jellyfin's own artwork providers, and a few titles move to their next poster on every run.
+- Rotating posters: each movie and series gets a pool of alternative posters from Jellyfin's own artwork providers, and a few titles move to their next poster on every run. Vetrina groups look-alikes so a new crop, size or title language is less likely to count as a poster change.
 - Seasonal collections: one collection per season, such as Christmas or Easter, that exists only while its dates are on, filled from MDBList lists, tags and named titles.
 - Curated shelves: an optional language model sorts titles into seasons and builds a few themed shelves every week, each with a one-sentence blurb.
 - Collection covers: every collection vetrina owns gets a 2x2 collage of its members' posters, changed weekly, and a description (the season's `overview` or the shelf's blurb). Collections are created locked, so Jellyfin cannot match them to an unrelated collection.
-- Dashboard: a web page with health, recent and upcoming poster changes, seasons, shelves, the run history and a page per title.
+- The dashboard shows recent and upcoming changes and lets you compare posters, prioritize sources, and follow each curator review through to Jellyfin.
 
 ## Quick start
 
@@ -63,36 +66,81 @@ The config is TOML; an unknown key is an error that names the key and line. `vet
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `timezone` | `UTC` | zone for schedules and season dates |
-| `state_dir` | `/state` | the only path vetrina writes to |
+| `state_dir` | `/state` | the only directory vetrina writes to |
 | `dry_run` | `false` | log every change instead of making it |
 | `jellyfin.url`, `jellyfin.libraries` | required | server address and the libraries vetrina may read and change |
 | `posters.enabled`, `posters.schedule` | `false`, `30 4 * * *` | poster rotation and its cron schedule |
 | `posters.max_per_run`, `posters.cooldown_days` | `25`, `7` | most titles changed per run, days before a title changes again |
-| `posters.pool_size` | `8` | candidate posters kept per title |
+| `posters.pool_size` | `8` | remote candidates kept per title |
 | `posters.languages` | `["en", ""]` | poster languages, `""` is textless; the first two share the pool three to one |
+| `posters.provider_priority` | `["Fanart"]` | first sources in each language, overridden by a saved dashboard order |
 | `posters.skip_tag` | `vetrina-skip` | titles with this tag are never changed |
 | `seasons.enabled`, `seasons.schedule` | `false`, `0 5 * * *` | seasonal collections |
 | `[[seasons.season]]` | none | `key`, `name`, `overview`, `window` (`12-01..01-06` or `easter-14..easter+1`), `lists`, `tags`, `include`, `exclude` |
 | `curator.enabled`, `curator.base_url`, `curator.model` | `false`, required | the language model curator, on any OpenAI compatible chat completions server |
+| `curator.max_requests` | `20` | model request budget per job run. Automatic poster creation needs at least two |
+| `curator.image_model` | unset | optional image model for automatic poster creation |
+| `curator.image_api` | `"openrouter"` | `"openrouter"` for `/images` or `"openai"` for `/images/generations` |
 | `curator.headers` | empty | extra request headers; they may appear in logs, so keys belong in `VETRINA_LLM_API_KEY` |
 | `covers.enabled`, `covers.schedule` | `true`, `15 5 * * *` | collection covers and descriptions |
 | `web.enabled`, `web.listen` | `false`, `0.0.0.0:8080` | the dashboard |
-| `web.actions` | `false` | let the dashboard refresh poster pools |
-
-The curator sends the model only titles, original titles, years, kinds, genres and a short overview; never ids, paths, tags, users or watch data.
+| `web.actions` | `false` | allow pool refresh, priority edits and configured poster creation |
 
 ## Dashboard
 
-With `web.enabled = true`, `vetrina run` also serves the dashboard on `web.listen`. It is off by default and has no login of its own: put it behind a reverse proxy that authenticates, or do not publish its port, because anyone who reaches it can read everything it shows. Secrets never appear in its answers.
+With `web.enabled = true`, `vetrina run` serves the dashboard on `web.listen`. **Protect it with an authenticating reverse proxy or keep the port private.** There is no built-in login. Anyone with access can read the dashboard and use every enabled action, including billable model calls. The default is read-only. Actions require `web.actions = true` and a same-origin dashboard request.
 
-Without `web.actions` it answers only GET and HEAD. With `web.actions = true` it can rebuild the poster pool of one title, or of every title in the background, from Jellyfin's list of remote images. A refresh never changes a poster, never writes to Jellyfin and keeps the rotation state; it does not start while another job runs, and it is recorded in the run history. Actions are accepted only from the dashboard's own page.
+- **Window** shows recent changes, Up Next and the two-week forecast. Use **Show previous** to compare the latest posters. Open the status control for the scheduler heartbeat and job times.
+- **Wall** searches the library with `/`. Filter by state or sort by due date, then open a title to compare its current poster, next candidate and saved original.
+- **Collections** shows active seasonal windows, their members and the current weekly shelves.
+- **Curator** appears when classification or shelves are enabled. It shows season scores before and after each review, including cleared matches. Weekly shelf history preserves the original lineup, blurb and model when available.
+- **Activity** filters runs by job and error status. Dry runs are labeled separately.
+
+[![Curator shows which titles joined the Christmas collection, how their scores changed and which rules applied](docs/curator.webp)](docs/curator.webp)
+
+A score above the cutoff can still leave a title outside a collection. Explicit exclusions win, and a name, tag or list can qualify a title independently. Vetrina ties these rules and the confirmed outcome to the exact published review used by the season job. The evaluated count excludes cached results. A preview can populate the classification cache, so a later publication can change scores with zero new evaluations.
+
+Curator history starts with the first review after upgrade. Older activity logs stay readable. The journal keeps up to 500 runs and 10,000 changes. Curator details have a separate 10,000-entry limit, so a busy review cannot push older activity out of the journal.
+
+Each run retains up to 250 scores, 250 sync outcomes and 250 shelf events. Scores that cross the cutoff take priority, followed by other changed scores. The dashboard flags omissions and expired details. An unrecorded outcome means Vetrina lacks evidence of what happened in Jellyfin.
+
+### Choose poster sources
+
+Open **Window → Where posters come from → Edit priority**. Use the up and down buttons to reorder providers, then **Save priority**. **Restore configured order** followed by Save removes the dashboard override from `posters/priority.json`. The provider list includes configured names and sources found in cached pools.
+
+Fanart goes first by default. Within each preferred language, sources take turns and the best eligible poster from each goes first. Sources outside your list follow in order of available candidates. Set `provider_priority = []` to use that ordering for all sources. Language preferences, size rules and manual poster protection still apply.
+
+Vetrina uses the remote images Jellyfin reports, including artwork plugins. After enabling a new provider in Jellyfin, refresh one movie’s pool to check its artwork. Saving priority marks cached pools for rebuild. Wait for normal rotation or choose **Refresh every pool** to rebuild them together. Neither action replaces displayed artwork. A refresh runs under the job lock and appears in Activity.
+
+### Compare look-alikes
+
+Open a title on the **Wall** and expand **Look-alikes set aside** below its pool. Each group shows the kept poster alongside the other versions, including their provider, language and dimensions. Open any poster for a full-size view. Use the arrows to compare versions and Escape to return. Window, Activity and refresh results show how many copies were set aside.
+
+Vetrina prefers versions at least 1,000 pixels wide, then uses your language order, pixel count and finally provider priority to break ties. It also checks candidates against the artwork on display, including generated posters. A pool may have fewer than the configured number of posters when there aren’t enough distinct designs.
+
+Pools rebuild once after upgrading. Vetrina checks up to five times the configured pool size per title, fetching up to four thumbnails at a time and caching fingerprints in `posters/prints.json`. Matching is best effort. Missing or unsupported thumbnails and substantially rearranged artwork can leave similar posters in a pool.
+
+### Automatic poster creation
+
+**AI poster creation is off by default.** Enable `posters.enabled`, `curator.enabled`, `web.enabled` and `web.actions`. Set `curator.model` and `curator.image_model` to a chat model and an image model available at the same `curator.base_url`. Both use the configured headers and `VETRINA_LLM_API_KEY`. The image endpoint must return a base64 JPEG or PNG in `data[0].b64_json`. See the [OpenRouter image API](https://openrouter.ai/blog/tutorials/image-generation/) for the default endpoint.
+
+1. In **Window → AI poster creation**, check the models and switch generation on. This authorizes recurring model charges. The selection survives restarts in `posters/generation.json`. Changing the endpoint, model or image API requires a fresh opt-in.
+2. Each scheduled poster run can create **at most one poster**. All due movies and series are eligible, including those with full pools. Vetrina follows the normal due order and skips titles it has already attempted. Manual runs, dry runs and pool refreshes never generate artwork.
+3. The curator uses the title, year, type, genres and up to 1,600 characters of Jellyfin’s synopsis when available. It sends its art direction to the image model. Vetrina leaves out library IDs, file paths, tags and watch history. This takes one chat request and one image request. There are no prompts to write or styles to choose.
+4. The new textless poster joins the title’s pool automatically after the run. It can appear on a later rotation under the same cooldown, lock, manual-change and original-backup rules. **Activity** records creation separately from a change on display.
+
+Vetrina records the attempt before sending either request. A failed or interrupted attempt can still incur charges, so Vetrina won’t retry that title automatically while it remains tracked. If `curator.max_requests` is below two, generation pauses before either call.
+
+Switching generation off stops new requests. Existing generated posters stay in rotation across pool refreshes. To remove one, open the title and choose **Withdraw** under the generated poster. The poster on display stays in place and Vetrina won’t generate another for that title while it remains tracked.
+
+If a local poster is missing or its contents have changed, Vetrina skips it and tries another eligible candidate. Restore the original generated file or withdraw the poster. If cleanup fails after withdrawal, the poster stays out of rotation and Activity reports the leftover file.
 
 ## State and undo
 
-- Everything vetrina remembers is JSON in `state_dir`. Before a poster changes for the first time, the original is saved in `posters/originals` (about 1 MB per title), and nothing changes unless that copy is on disk. `vetrina once posters.restore` puts the originals back; disable `posters` first, or the next run starts rotating again. A title missing from the server for 30 days is forgotten with its original.
+- Vetrina stores its JSON state and images in `state_dir`. Local prints live in `posters/generated` with metadata in `posters/artwork.json`. Before a poster changes for the first time, the original is saved in `posters/originals` (about 1 MB per title), and nothing changes unless that copy is on disk. `vetrina once posters.restore` puts the originals back; disable `posters` first, or the next run starts rotating again. A title missing from the server for 30 days is forgotten with its original.
 - A poster or cover changed by hand is left alone from then on. Locked titles are never changed.
 - Only the allow-listed libraries are read and changed. The only thing vetrina deletes is a collection the same module created; it never deletes media and leaves alone a collection someone else made. Deleting the state directory makes it forget which collections it owns, and it then refuses to change them.
-- `--dry-run` or `dry_run = true` sends no changes at all.
+- `--dry-run` or `dry_run = true` leaves Jellyfin unchanged. Classification can still call the model and update local cache and journal files.
 
 ## Development
 

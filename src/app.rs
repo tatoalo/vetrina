@@ -86,6 +86,7 @@ impl App {
         let jellyfin = self.connect(mode).await?.scoped(module);
         Ok(Context {
             job,
+            trigger: Trigger::Manual,
             dry_run,
             config: Arc::clone(&self.config),
             jellyfin,
@@ -98,18 +99,32 @@ impl App {
     }
 
     pub async fn execute(&self, job: &Job, dry_run: bool, cancel: &Cancel) -> Report {
+        self.execute_from(job, dry_run, cancel, Trigger::Manual)
+            .await
+    }
+
+    pub(crate) async fn execute_from(
+        &self,
+        job: &Job,
+        dry_run: bool,
+        cancel: &Cancel,
+        trigger: Trigger,
+    ) -> Report {
         let started = Instant::now();
         let name = job.spec.name();
         let dry_run = dry_run || self.config.dry_run;
         let mut report = match self.context(name, dry_run, cancel.clone()).await {
-            Ok(ctx) => match job.spec.run(&ctx).await {
-                Ok(report) => report,
-                Err(error) => {
-                    let mut report = ctx.report();
-                    report.error(describe(error.as_ref()));
-                    report
+            Ok(mut ctx) => {
+                ctx.trigger = trigger;
+                match job.spec.run(&ctx).await {
+                    Ok(report) => report,
+                    Err(error) => {
+                        let mut report = ctx.report();
+                        report.error(describe(error.as_ref()));
+                        report
+                    }
                 }
-            },
+            }
             Err(error) => {
                 let mut report = Report::new(name, dry_run);
                 match error {

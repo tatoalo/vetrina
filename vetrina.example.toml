@@ -21,6 +21,8 @@ max_per_run = 25
 pool_size = 8
 pool_refresh_days = 30
 languages = ["en", ""]
+# The dashboard can override this order. [] lets larger sources go first.
+provider_priority = ["Fanart"]
 min_width = 600
 skip_tag = "vetrina-skip"
 
@@ -61,6 +63,10 @@ shelves_enabled = true
 shelves_schedule = "30 5 * * 1"
 base_url = "https://openrouter.ai/api/v1"
 model = "google/gemini-2.5-flash"
+# Optional automatic poster creation. Enable in the dashboard to allow up to one per scheduled
+# poster run. Each poster joins the pool automatically and can incur chat and image charges.
+# image_model = "your-image-model-id"
+# image_api = "openrouter"  # or "openai" for /images/generations
 timeout_secs = 120
 max_requests = 20
 classify_batch_size = 25

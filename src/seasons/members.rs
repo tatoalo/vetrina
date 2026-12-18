@@ -4,6 +4,7 @@ use serde::de::{self, Deserialize, Deserializer};
 
 use super::Season;
 use super::mdblist::{List, ListRef};
+use crate::curator::history::Rules;
 use crate::model::{ItemId, ItemKind, LibraryItem, ProviderIds};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +59,9 @@ impl<'de> Deserialize<'de> for Title {
 }
 
 impl Entry {
+    pub fn id(&self) -> ItemId {
+        self.id
+    }
     pub fn new(item: LibraryItem) -> Self {
         let mut ids = item.provider_ids;
         ids.imdb = ids
@@ -115,20 +119,29 @@ impl<'a> Matcher<'a> {
         })
     }
 
-    pub fn members(&self, library: &[Entry]) -> BTreeSet<ItemId> {
+    pub fn members(
+        &self,
+        library: &[Entry],
+        tracked: &mut BTreeMap<ItemId, Rules>,
+    ) -> BTreeSet<ItemId> {
         library
             .iter()
-            .filter(|entry| !self.season.exclude.iter().any(|title| title.matches(entry)))
-            .filter(|entry| {
-                self.chosen.contains(&entry.id)
-                    || entry.tags.iter().any(|tag| self.tags.contains(tag))
-                    || self.season.include.iter().any(|title| title.matches(entry))
-                    || self
+            .filter_map(|entry| {
+                let rules = Rules {
+                    excluded: self.season.exclude.iter().any(|title| title.matches(entry)),
+                    score: self.chosen.contains(&entry.id),
+                    tag: entry.tags.iter().any(|tag| self.tags.contains(tag)),
+                    named: self.season.include.iter().any(|title| title.matches(entry)),
+                    list: self
                         .lists
                         .iter()
-                        .any(|list| list.matches(entry.kind, &entry.ids))
+                        .any(|list| list.matches(entry.kind, &entry.ids)),
+                };
+                if let Some(record) = tracked.get_mut(&entry.id) {
+                    *record = rules;
+                }
+                rules.qualifies().then_some(entry.id)
             })
-            .map(|entry| entry.id)
             .collect()
     }
 }
