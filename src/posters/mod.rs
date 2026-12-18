@@ -78,6 +78,8 @@ impl Title {
 }
 
 pub(crate) const PRIORITY_FILE: &str = "posters/priority.json";
+pub(crate) const SOURCES_FILE: &str = "posters/sources.json";
+pub(crate) type Sources = BTreeMap<String, bool>;
 
 pub(crate) fn effective(
     config: &Config,
@@ -86,6 +88,16 @@ pub(crate) fn effective(
     let mut resolved = config.clone();
     if let Some(priority) = state.load_opt(PRIORITY_FILE)? {
         resolved.provider_priority = priority;
+    }
+    match state.load::<Sources>(SOURCES_FILE) {
+        Ok(sources) => {
+            if let Some(&enabled) = sources.get(amp::KEY) {
+                resolved.alternativemovieposters.enabled = enabled;
+            }
+        }
+        Err(error) => {
+            warn!(%error, "the dashboard's poster sources are unreadable; using the config file")
+        }
     }
     Ok(resolved)
 }
@@ -96,6 +108,7 @@ pub(crate) fn rules(config: &Config) -> Rules<'_> {
         priority: &config.provider_priority,
         min_width: config.min_width,
         size: usize::try_from(config.pool_size).unwrap_or(usize::MAX),
+        amp: config.alternativemovieposters.enabled,
     }
 }
 

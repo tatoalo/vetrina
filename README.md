@@ -89,11 +89,11 @@ The config is TOML; an unknown key is an error that names the key and line. `vet
 | `curator.headers` | empty | extra request headers; they may appear in logs, so keys belong in `VETRINA_LLM_API_KEY` |
 | `covers.enabled`, `covers.schedule` | `true`, `15 5 * * *` | collection covers and descriptions |
 | `web.enabled`, `web.listen` | `false`, `0.0.0.0:8080` | the dashboard |
-| `web.actions` | `false` | allow pool refresh, priority edits and configured poster creation |
+| `web.actions` | `false` | allow pool refresh, priority edits, the AlternativeMoviePosters switch and configured poster creation |
 
 ## Dashboard
 
-With `web.enabled = true`, `vetrina run` serves the dashboard on `web.listen`.
+With `web.enabled = true`, `vetrina run` serves the dashboard on `web.listen`. It can be added to the home screen as an app, with no offline mode because it shows live data.
 
 - **Window** shows recent changes, Up Next and the two-week forecast. Use **Show previous** to compare the latest posters. Open the status control for the scheduler heartbeat and job times.
 - **Wall** searches the library with `/`. Filter by state or sort by due date, then open a title to compare its current poster, next candidate and saved original.
@@ -115,7 +115,7 @@ Open **Window → Where posters come from → Edit priority**. Use the up and do
 
 Fanart goes first by default. Within each preferred language, sources take turns and the best eligible poster from each goes first. Sources outside your list follow in order of available candidates. Set `provider_priority = []` to use that ordering for all sources. Language preferences, size rules and manual poster protection still apply.
 
-Set `posters.alternativemovieposters.enabled = true` to search alternativemovieposters.com for each title (and its original title when needed). Vetrina reads at most `posters.alternativemovieposters.max_search_pages` result pages and stops as soon as it has enough matching posters. AlternativeMoviePosters art counts as English and follows the same width, language, look-alike and priority rules.
+Set `posters.alternativemovieposters.enabled = true` to search alternativemovieposters.com for each title (and its original title when needed). Vetrina reads at most `posters.alternativemovieposters.max_search_pages` result pages and stops as soon as it has enough matching posters. AlternativeMoviePosters art counts as English and follows the same width, language, look-alike and priority rules. It can also be switched in the dashboard under **Window → Where posters come from**. The dashboard choice overrides the config, is kept in `posters/sources.json` and marks cached pools for rebuild.
 
 Vetrina uses the remote images Jellyfin reports, including artwork plugins. After enabling a new provider in Jellyfin, refresh one movie’s pool to check its artwork. Saving priority marks cached pools for rebuild. Wait for normal rotation or choose **Refresh every pool** to rebuild them together. Neither action replaces displayed artwork. A refresh runs under the job lock and appears in Activity.
 

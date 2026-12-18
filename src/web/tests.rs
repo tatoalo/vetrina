@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use hyper::header::{
-    ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
@@ -91,6 +92,32 @@ async fn only_reads_are_answered_and_every_answer_is_locked_down() {
     let overview = body(overview).await;
     assert_eq!(overview["jellyfin"]["reachable"], json!(false));
     assert!(!overview.to_string().contains("test-key"));
+}
+
+#[tokio::test]
+async fn the_app_manifest_and_its_icons_are_served() {
+    let dir = TempDir::new();
+    let web = web(&dir);
+    let response = send(&web, Method::GET, "/manifest.webmanifest").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[CONTENT_TYPE],
+        "application/manifest+json"
+    );
+    let manifest = body(response).await;
+    assert_eq!(manifest["display"], "standalone");
+    let shortcuts = manifest["shortcuts"].as_array().expect("shortcuts");
+    let icons: Vec<&Value> = [&manifest]
+        .into_iter()
+        .chain(shortcuts)
+        .flat_map(|entry| entry["icons"].as_array().expect("icons"))
+        .collect();
+    for icon in icons {
+        let src = icon["src"].as_str().expect("src");
+        let served = send(&web, Method::GET, &format!("/{src}")).await;
+        assert_eq!(served.status(), StatusCode::OK, "{src}");
+        assert_eq!(served.headers()[CONTENT_TYPE], "image/png", "{src}");
+    }
 }
 
 #[tokio::test]
@@ -414,6 +441,39 @@ async fn priority_requires_the_current_known_providers_and_survives_restart() {
         act(&reopened, Method::POST, path, &[]).await.status(),
         StatusCode::FORBIDDEN
     );
+}
+
+#[tokio::test]
+async fn the_source_switch_overrides_the_config_until_it_matches_again() {
+    let dir = TempDir::new();
+    let path = "/api/sources";
+    let posters = "[posters]\nenabled = true\n";
+    let on = json!({"alternativemovieposters": true});
+    let off = web_at(&dir, OFFLINE, Secrets::default(), posters);
+    assert_eq!(
+        submit(&off, path, on.clone()).await.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    let extra = format!("{ACTIONS}{posters}");
+    let web = web_at(&dir, OFFLINE, Secrets::default(), &extra);
+    assert_eq!(
+        body(submit(&web, path, on).await).await["alternativemovieposters"],
+        json!({"enabled": true, "configured": false})
+    );
+    let reopened = web_at(&dir, OFFLINE, Secrets::default(), &extra);
+    let overview = body(send(&reopened, Method::GET, "/api/overview").await).await;
+    assert_eq!(
+        overview["sources"]["alternativemovieposters"]["enabled"],
+        true
+    );
+    let file = StateStore::open(dir.path())
+        .expect("state")
+        .path(crate::posters::SOURCES_FILE)
+        .expect("path");
+    assert!(file.exists());
+    let back = submit(&reopened, path, json!({"alternativemovieposters": false})).await;
+    assert_eq!(back.status(), StatusCode::OK);
+    assert!(!file.exists());
 }
 
 #[tokio::test]
