@@ -5,15 +5,15 @@ use bytes::Bytes;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
+use super::plan::{Calendar, Outlook, plan, spread};
 use super::pool::{Pool, Rules};
 use super::store::{Content, Entry, Rotation, Store};
-use super::{Calendar, Title, likeness, plan, restore, rotate};
+use super::{Title, likeness, restore, rotate};
 use crate::config::{Config, HttpConfig};
 use crate::http::Http;
 use crate::jellyfin::{Image, Mode, RemoteImage};
 use crate::job::{Cancel, Context};
 use crate::model::ItemId;
-use crate::report::Report;
 use crate::schedule::Timezone;
 use crate::secret::Secrets;
 use crate::state::StateStore;
@@ -255,16 +255,67 @@ fn plan_orders_never_changed_first_then_oldest_and_respects_outside_changes() {
         today: now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         tz: jiff::tz::TimeZone::UTC,
     };
-    let mut report = Report::new("posters", false);
-
-    let due = plan(&titles, &rotation, &calendar, 7, &mut report);
+    let planned = plan(&titles, &rotation, &calendar, 7);
+    let due = planned.due;
 
     let mut never = [0, 1];
-    never.sort_by_key(|&index| super::spread(titles[index].id));
+    never.sort_by_key(|&index| spread(titles[index].id));
     assert_eq!(due[..2], never);
     assert_eq!(due[2..], [7, 2, 10]);
-    assert_eq!(report.skipped, 4);
-    assert!(report.changes.is_empty());
+    assert_eq!(planned.skipped, 4);
+}
+
+#[test]
+fn the_forecasts_first_night_is_the_head_of_the_plan() {
+    let now: Timestamp = "2026-12-17T03:30:00Z".parse().expect("now");
+    let day = SignedDuration::from_hours(24);
+    let titles: Vec<Title> = (1..=9)
+        .map(|id| title(id, Some(&format!("t{id}")), id == 9))
+        .collect();
+    let mut rotation = Rotation::default();
+    rotation.items.insert(
+        titles[0].id,
+        Entry {
+            changed: Some(now - day * 30),
+            tag: Some("t1".into()),
+            ..Entry::default()
+        },
+    );
+    rotation.items.insert(
+        titles[1].id,
+        Entry {
+            changed: Some(now - day),
+            tag: Some("t2".into()),
+            ..Entry::default()
+        },
+    );
+    let tz = jiff::tz::TimeZone::UTC;
+    let pools = std::collections::BTreeMap::new();
+    let outlook = Outlook {
+        titles: &titles,
+        rotation: &rotation,
+        pools: &pools,
+        tz: &tz,
+        cooldown_days: 7,
+        refresh_days: 30,
+        budget: 3,
+    };
+
+    let nights = outlook.forecast(&[now, now + day, now + day * 2]);
+    let due = plan(&titles, &rotation, &Calendar::on(now, &tz), 7).due;
+
+    let picked = |night: usize| -> Vec<usize> {
+        nights[night]
+            .picks
+            .iter()
+            .map(|(index, _)| *index)
+            .collect()
+    };
+    assert_eq!(due.len(), 7);
+    assert_eq!(picked(0), due[..3]);
+    assert_eq!((nights[0].changes, nights[0].waiting), (3, 4));
+    assert_eq!(picked(1), due[3..6]);
+    assert_eq!((nights[2].changes, nights[2].waiting), (1, 0));
 }
 
 fn context(

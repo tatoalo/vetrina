@@ -1,7 +1,8 @@
 mod config;
 mod likeness;
-mod pool;
-mod store;
+pub(crate) mod plan;
+pub(crate) mod pool;
+pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 
@@ -9,8 +10,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context as _, anyhow};
 use jiff::Timestamp;
-use jiff::civil::Date;
-use jiff::tz::TimeZone;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
@@ -20,6 +19,7 @@ use crate::model::{ImageType, ItemId, ItemKind, LibraryItem};
 use crate::report::{Change, Report, describe};
 
 pub use config::Config;
+use plan::{Calendar, Readiness, plan};
 use pool::{Pool, Poster, Rules};
 use store::{Content, Entry, Pools, Rotation, Store};
 
@@ -35,16 +35,16 @@ pub fn jobs(config: &Config) -> Vec<JobSpec> {
 }
 
 #[derive(Debug)]
-struct Title {
-    id: ItemId,
-    label: String,
-    tag: Option<String>,
-    blur: Option<String>,
-    held: bool,
+pub(crate) struct Title {
+    pub(crate) id: ItemId,
+    pub(crate) label: String,
+    pub(crate) tag: Option<String>,
+    pub(crate) blur: Option<String>,
+    pub(crate) held: bool,
 }
 
 impl Title {
-    fn new(item: LibraryItem, skip_tag: &str) -> Self {
+    pub(crate) fn new(item: LibraryItem, skip_tag: &str) -> Self {
         let tagged = !skip_tag.is_empty()
             && item
                 .tags
@@ -60,15 +60,11 @@ impl Title {
     }
 }
 
-struct Calendar {
-    today: Date,
-    tz: TimeZone,
-}
-
-impl Calendar {
-    fn days_since(&self, then: Timestamp) -> i64 {
-        let day = then.to_zoned_datetime(self.tz.clone()).date();
-        self.today.duration_since(day).as_hours() / 24
+pub(crate) fn rules(config: &Config) -> Rules<'_> {
+    Rules {
+        languages: &config.languages,
+        min_width: config.min_width,
+        size: usize::try_from(config.pool_size).unwrap_or(usize::MAX),
     }
 }
 
@@ -77,11 +73,7 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
     let mut report = ctx.report();
     let store = Store::new(ctx.state(), !ctx.dry_run());
     let mut rotation = store.rotation()?;
-    let rules = Rules {
-        languages: &config.languages,
-        min_width: config.min_width,
-        size: usize::try_from(config.pool_size).unwrap_or(usize::MAX),
-    };
+    let rules = rules(config);
     let fingerprint = rules.fingerprint();
     let mut pools = store.pools().unwrap_or_else(|error| {
         warn!(%error, "the poster pool cache is unreadable; rebuilding it");
@@ -98,10 +90,7 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
         return Ok(report);
     };
     let now = ctx.now().timestamp();
-    let calendar = Calendar {
-        today: ctx.now().date(),
-        tz: ctx.timezone().clone(),
-    };
+    let calendar = Calendar::on(now, ctx.timezone());
 
     track_missing(
         ctx,
@@ -116,13 +105,9 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
     if recheck(ctx, &mut rotation, &titles, now, &mut report).await {
         store.save_rotation(&rotation)?;
     }
-    let due = plan(
-        &titles,
-        &rotation,
-        &calendar,
-        config.cooldown_days,
-        &mut report,
-    );
+    let planned = plan(&titles, &rotation, &calendar, config.cooldown_days);
+    report.skip_many(planned.skipped);
+    let due = planned.due;
 
     let budget = usize::try_from(config.max_per_run).unwrap_or(usize::MAX);
     debug!(
@@ -136,9 +121,12 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
             break;
         }
         let title = &titles[index];
-        let stale = pools.items.get(&title.id).is_none_or(|pool| {
-            calendar.days_since(pool.fetched) >= i64::from(config.pool_refresh_days)
-        });
+        let stale = Readiness::of(
+            pools.items.get(&title.id),
+            &calendar,
+            config.pool_refresh_days,
+        )
+        .needs_lookup();
         if stale && lookups < budget {
             lookups += 1;
             match ctx
@@ -228,7 +216,8 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
             report.change(
                 Change::new("rotate", title.label.clone())
                     .item(title.id)
-                    .detail(poster.describe()),
+                    .detail(poster.describe())
+                    .swap(current.clone(), poster.url.clone()),
             );
         }
         if stopped {
@@ -337,40 +326,6 @@ async fn recheck(
         );
     }
     noticed
-}
-
-fn plan(
-    titles: &[Title],
-    rotation: &Rotation,
-    calendar: &Calendar,
-    cooldown_days: u32,
-    report: &mut Report,
-) -> Vec<usize> {
-    let mut due: Vec<(Option<Timestamp>, u64, usize)> = Vec::new();
-    for (index, title) in titles.iter().enumerate() {
-        let Some(tag) = title.tag.as_deref().filter(|_| !title.held) else {
-            report.skip();
-            continue;
-        };
-        let Some(entry) = rotation.items.get(&title.id) else {
-            due.push((None, spread(title.id), index));
-            continue;
-        };
-        if entry.kept.is_some() || (entry.changed.is_some() && entry.tag.as_deref() != Some(tag)) {
-            report.skip();
-            continue;
-        }
-        let last = entry.last_try();
-        if last.is_none_or(|last| calendar.days_since(last) >= i64::from(cooldown_days)) {
-            due.push((last, spread(title.id), index));
-        }
-    }
-    due.sort_unstable();
-    due.into_iter().map(|(.., index)| index).collect()
-}
-
-fn spread(id: ItemId) -> u64 {
-    store::fnv(id.to_string().as_bytes())
 }
 
 fn saved(store: &Store<'_>, rotation: &Rotation, report: &mut Report) -> bool {

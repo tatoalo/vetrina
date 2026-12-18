@@ -28,6 +28,8 @@ pub struct Config {
     pub seasons: crate::seasons::Config,
     #[serde(default)]
     pub curator: crate::curator::Config,
+    #[serde(default)]
+    pub web: crate::web::Config,
 }
 
 #[derive(Debug, Clone, Deserialize)]

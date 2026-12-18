@@ -9,8 +9,10 @@ use tracing::{debug, info, warn};
 use crate::app::App;
 use crate::jellyfin::Mode;
 use crate::job::{Cancel, Job};
+use crate::journal::Trigger;
 use crate::report::{Report, describe};
 use crate::state::Lock;
+use crate::web;
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 pub const HEARTBEAT_STALE_AFTER: Duration = Duration::from_secs(180);
@@ -40,6 +42,11 @@ impl Shutdown {
 
 pub async fn run(app: &App, dry_run: bool) -> anyhow::Result<()> {
     let _daemon = app.state().try_lock(Lock::Daemon)?;
+    let _dashboard = if app.config().web.enabled {
+        Some(web::start(app, dry_run).await?)
+    } else {
+        None
+    };
     let mut shutdown = Shutdown::install()?;
     app.state().touch_heartbeat()?;
     let mut last_beat = Instant::now();
@@ -130,6 +137,7 @@ async fn run_job(app: &App, job: &Job, dry_run: bool, shutdown: &mut Shutdown) -
         }
     };
     info!(job = name, "job started");
+    let started = Timestamp::now();
     let cancel = Cancel::default();
     let mut execution = pin!(app.execute(job, dry_run, &cancel));
     let mut deadline: Option<Instant> = None;
@@ -138,6 +146,7 @@ async fn run_job(app: &App, job: &Job, dry_run: bool, shutdown: &mut Shutdown) -
         tokio::select! {
             report = &mut execution => {
                 log_report(&report);
+                app.record(&report, started, Trigger::Scheduled);
                 return deadline.is_none();
             }
             () = sleep(HEARTBEAT_INTERVAL) => {

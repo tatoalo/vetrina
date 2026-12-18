@@ -108,6 +108,32 @@ impl Client {
         }))
     }
 
+    pub async fn resized_image(
+        &self,
+        id: ItemId,
+        kind: ImageType,
+        max_width: u32,
+    ) -> Result<Option<Image>, Error> {
+        let query = Query::new().with("maxWidth", max_width).with("quality", 90);
+        let fetched = match self
+            .get_bytes(&format!("/Items/{id}/Images/{kind}"), query)
+            .await
+        {
+            Ok(fetched) => fetched,
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(Image {
+            content_type: fetched
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned(),
+            bytes: fetched.body,
+        }))
+    }
+
     pub async fn upload_image(
         &self,
         id: ItemId,

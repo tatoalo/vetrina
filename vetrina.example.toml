@@ -68,3 +68,7 @@ shelf_catalogue_limit = 600
 
 # [curator.headers]
 # x-opencode-session = "vetrina"
+
+[web]
+enabled = false
+listen = "0.0.0.0:8080"

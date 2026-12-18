@@ -1,6 +1,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::ItemId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,6 +11,13 @@ pub struct Change {
     pub subject: String,
     pub item: Option<ItemId>,
     pub detail: Option<String>,
+    pub swap: Option<Swap>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Swap {
+    pub from: Option<String>,
+    pub to: String,
 }
 
 impl Change {
@@ -18,6 +27,7 @@ impl Change {
             subject: subject.into(),
             item: None,
             detail: None,
+            swap: None,
         }
     }
 
@@ -28,6 +38,14 @@ impl Change {
 
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn swap(mut self, from: Option<String>, to: impl Into<String>) -> Self {
+        self.swap = Some(Swap {
+            from,
+            to: to.into(),
+        });
         self
     }
 }

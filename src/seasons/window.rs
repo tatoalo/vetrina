@@ -28,7 +28,15 @@ impl Window {
         })
     }
 
-    fn dates(&self, year: i16) -> Option<(Date, Date)> {
+    pub fn occurrence(&self, today: Date) -> Option<(Date, Date)> {
+        let year = today.year();
+        (year.saturating_sub(1)..=year.saturating_add(2))
+            .filter_map(|anchor| self.dates(anchor))
+            .filter(|(_, end)| *end >= today)
+            .min_by_key(|(start, _)| *start)
+    }
+
+    pub fn dates(&self, year: i16) -> Option<(Date, Date)> {
         let start = self.from.on(year)?;
         let end = self.until.on(year)?;
         if end >= start {

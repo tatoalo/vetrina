@@ -24,6 +24,7 @@ COPY --from=build /out/vetrina /vetrina
 COPY --from=build --chown=1000:1000 /out/state /state
 USER 1000:1000
 ENV VETRINA_CONFIG=/config/vetrina.toml
+EXPOSE 8080
 HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=3 CMD ["/vetrina", "health"]
 ENTRYPOINT ["/vetrina"]
 CMD ["run"]

@@ -1,10 +1,13 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use jiff::Timestamp;
+
 use crate::config::Config;
 use crate::http::Http;
 use crate::jellyfin::{self, Client, Mode, Settings};
 use crate::job::{Cancel, Context, Job, registry};
+use crate::journal::{self, Run, Trigger};
 use crate::report::{Report, describe};
 use crate::secret::{Secret, Secrets};
 use crate::state::StateStore;
@@ -58,14 +61,21 @@ impl App {
         self.jobs.iter().find(|job| job.spec.name() == name)
     }
 
+    pub(crate) fn shared_config(&self) -> Arc<Config> {
+        Arc::clone(&self.config)
+    }
+
+    pub(crate) fn settings(&self) -> Settings {
+        Settings::new(&self.config.jellyfin, self.jellyfin_api_key.clone())
+    }
+
+    pub fn record(&self, report: &Report, started: Timestamp, trigger: Trigger) {
+        let run = Run::new(report, started, trigger, |text| self.http.redact_text(text));
+        journal::record(&self.state, run);
+    }
+
     pub async fn connect(&self, mode: Mode) -> Result<Client, jellyfin::Error> {
-        Client::connect(
-            self.http.clone(),
-            Settings::new(&self.config.jellyfin, self.jellyfin_api_key.clone()),
-            mode,
-            &self.state,
-        )
-        .await
+        Client::connect(self.http.clone(), self.settings(), mode, &self.state).await
     }
 
     pub async fn context(

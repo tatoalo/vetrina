@@ -14,7 +14,7 @@ use crate::model::{CollectionId, ItemId, LibraryItem};
 use crate::report::{Change, Report, describe};
 use crate::seasons::Season;
 
-const STATE_FILE: &str = "curator/shelves.json";
+pub(crate) const STATE_FILE: &str = "curator/shelves.json";
 const OVERVIEW_CHARS: usize = 120;
 const NAME_CHARS: usize = 40;
 const NAME_LIMIT: usize = 60;
@@ -24,18 +24,18 @@ const FOLDER_UNSAFE: [char; 9] = ['"', '<', '>', '|', ':', '*', '?', '\\', '/'];
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct State {
-    current: Vec<Shelf>,
-    incoming: Vec<Shelf>,
-    retired: Vec<Shelf>,
-    history: Vec<String>,
+pub(crate) struct State {
+    pub(crate) current: Vec<Shelf>,
+    pub(crate) incoming: Vec<Shelf>,
+    pub(crate) retired: Vec<Shelf>,
+    pub(crate) history: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Shelf {
-    id: CollectionId,
-    name: String,
-    created_at: Timestamp,
+pub(crate) struct Shelf {
+    pub(crate) id: CollectionId,
+    pub(crate) name: String,
+    pub(crate) created_at: Timestamp,
 }
 
 #[derive(Debug)]

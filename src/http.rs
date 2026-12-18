@@ -103,6 +103,10 @@ impl Http {
         &self.client
     }
 
+    pub fn redact_text(&self, text: &str) -> String {
+        String::from_utf8_lossy(&self.scrub(Bytes::copy_from_slice(text.as_bytes()))).into_owned()
+    }
+
     pub async fn fetch(&self, request: RequestBuilder) -> reqwest::Result<Fetched> {
         self.fetch_with(request, Retry::Idempotent).await
     }
@@ -236,7 +240,7 @@ fn oversized(url: &Url, limit: usize) -> Fetched {
 }
 
 #[allow(deprecated)]
-fn tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
+pub(crate) fn tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
