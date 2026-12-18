@@ -6,7 +6,7 @@ vetrina keeps a Jellyfin 12 library looking alive. It runs as a small scheduler 
 
 ## What it does
 
-- Rotating posters: each movie and series gets a pool of alternative posters from Jellyfin's own artwork providers, and a few titles move to their next poster on every run.
+- Rotating posters: each movie and series gets a pool of alternative posters from Jellyfin's own artwork providers, and a few titles move to their next poster on every run. Copies of the same artwork (another size, crop or title language) are set aside and the best one stays, so every change is a visibly different poster.
 - Seasonal collections: one collection per season, such as Christmas or Easter, that exists only while its dates are on, filled from MDBList lists, tags and named titles.
 - Curated shelves: an optional language model sorts titles into seasons and builds a few themed shelves every week, each with a one-sentence blurb.
 - Collection covers: every collection vetrina owns gets a 2x2 collage of its members' posters, changed weekly, and a description (the season's `overview` or the shelf's blurb). Collections are created locked, so Jellyfin cannot match them to an unrelated collection.
