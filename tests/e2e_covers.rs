@@ -187,6 +187,18 @@ impl Raw {
             .map(CollectionId::new))
     }
 
+    async fn locked_titles(&self) -> Result<Vec<String>, String> {
+        let listed = self
+            .json("/Items?recursive=true&includeItemTypes=Movie,Series&isLocked=true&collapseBoxSetItems=false")
+            .await?;
+        Ok(listed["Items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["Name"].as_str().map(str::to_owned))
+            .collect())
+    }
+
     async fn cover(&self, id: CollectionId) -> Result<(Vec<u8>, Picture), String> {
         let jpeg = self
             .get(&format!("/Items/{id}/Images/Primary?format=Jpg"))
@@ -292,6 +304,11 @@ async fn steps(env: &Env) -> Result<(), String> {
         "a collection named {:?} already exists on the test server",
         env.name
     );
+    let locked = env.raw.locked_titles().await?;
+    check!(
+        locked.is_empty(),
+        "unlock these titles on the test server first: {locked:?}"
+    );
     let titles = env.titles().await?;
     check!(
         titles.len() >= 5,
@@ -333,6 +350,11 @@ async fn steps(env: &Env) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let recorded = &covers[id.to_string()];
     check!(record["LockData"] == true, "not locked: {record}");
+    let locked = env.raw.locked_titles().await?;
+    check!(
+        locked.is_empty(),
+        "creating the collection locked these titles: {locked:?}"
+    );
     check!(
         record["ProviderIds"]
             .as_object()
@@ -380,16 +402,21 @@ async fn steps(env: &Env) -> Result<(), String> {
     env.raw.upload(id, ImageType::Primary, &foreign).await?;
     env.raw.upload(id, ImageType::Thumb, &foreign).await?;
     let healed = env.run(&open, "covers", false).await;
+    let record = env.raw.record(id).await?;
+    let locked = env.raw.locked_titles().await?;
     check!(
-        healed.is_ok() && actions(&healed) == ["lock", "describe", "clear", "cover"],
+        record["LockData"] == false && locked.is_empty(),
+        "the healing run changed locks: collection {}, titles {locked:?}",
+        record["LockData"]
+    );
+    check!(
+        healed.is_ok() && actions(&healed) == ["unmatch", "describe", "clear", "cover"],
         "healing run: {healed}"
     );
-    let record = env.raw.record(id).await?;
     check!(
-        record["LockData"] == true
-            && record["ProviderIds"]
-                .as_object()
-                .is_none_or(|ids| ids.is_empty())
+        record["ProviderIds"]
+            .as_object()
+            .is_none_or(|ids| ids.is_empty())
             && record["Overview"] == text.as_str()
             && record["ImageTags"].get("Thumb").is_none(),
         "not healed: {record}"
@@ -439,6 +466,8 @@ async fn steps(env: &Env) -> Result<(), String> {
         covers.get(id.to_string()).is_none(),
         "the deleted collection is still in the covers state: {covers}"
     );
+    let locked = env.raw.locked_titles().await?;
+    check!(locked.is_empty(), "titles left locked: {locked:?}");
     Ok(())
 }
 

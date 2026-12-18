@@ -2,24 +2,13 @@ use bytes::Bytes;
 use serde_json::{Map, Value};
 
 use super::types::QueryResult;
-use super::{Client, Error, Image, Item, Mutation, Query, Upload};
+use super::{Client, Error, Image, Item, Mutation, Query, Refusal, Upload};
 use crate::model::{CollectionId, ImageType, ItemId};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record(Map<String, Value>);
 
 impl Record {
-    pub fn new(fields: Map<String, Value>) -> Self {
-        Self(fields)
-    }
-
-    pub fn locked(&self) -> bool {
-        self.0
-            .get("LockData")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    }
-
     pub fn overview(&self) -> &str {
         self.0
             .get("Overview")
@@ -66,10 +55,6 @@ impl Record {
         kinds
     }
 
-    pub fn lock(&mut self) {
-        self.0.insert("LockData".into(), Value::Bool(true));
-    }
-
     pub fn clear_provider_ids(&mut self) {
         self.0
             .insert("ProviderIds".into(), Value::Object(Map::new()));
@@ -98,7 +83,20 @@ impl Client {
 
     pub async fn update_collection(&self, id: CollectionId, record: &Record) -> Result<(), Error> {
         self.ready(id).await?;
-        let body = serde_json::to_vec(&record.0)
+        let lock = self
+            .record(id)
+            .await?
+            .ok_or(Refusal::Missing { id: id.item_id() })?
+            .0
+            .get("LockData")
+            .filter(|lock| lock.is_boolean())
+            .cloned()
+            .ok_or(Error::Unsupported(
+                "the collection does not say whether it is locked",
+            ))?;
+        let mut fields = record.0.clone();
+        fields.insert("LockData".into(), lock);
+        let body = serde_json::to_vec(&fields)
             .map_err(|_| Error::Unsupported("the collection cannot be written as JSON"))?;
         let upload = Upload {
             content_type: "application/json".into(),
