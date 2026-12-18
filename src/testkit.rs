@@ -63,6 +63,11 @@ impl Reply {
             body: Vec::new(),
         }
     }
+
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
 }
 
 type Handler = dyn Fn(&Request) -> Reply + Send + Sync;

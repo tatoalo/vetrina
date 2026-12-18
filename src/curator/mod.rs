@@ -1,7 +1,7 @@
 mod catalogue;
 mod classify;
 mod llm;
-mod shelves;
+pub(crate) mod shelves;
 #[cfg(test)]
 mod tests;
 

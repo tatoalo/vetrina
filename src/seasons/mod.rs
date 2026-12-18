@@ -26,7 +26,7 @@ pub use window::Window;
 
 use members::{Entry, Matcher};
 
-const COLLECTIONS_FILE: &str = "seasons/collections.json";
+pub(crate) const COLLECTIONS_FILE: &str = "seasons/collections.json";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -86,9 +86,9 @@ async fn sync(ctx: &Context) -> anyhow::Result<Report> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Recorded {
-    id: CollectionId,
-    name: String,
+pub(crate) struct Recorded {
+    pub(crate) id: CollectionId,
+    pub(crate) name: String,
 }
 
 struct Run<'a> {

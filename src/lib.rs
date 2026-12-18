@@ -7,6 +7,7 @@ pub mod curator;
 pub mod http;
 pub mod jellyfin;
 pub mod job;
+pub mod journal;
 mod logging;
 pub mod model;
 pub mod posters;
@@ -19,6 +20,7 @@ pub mod state;
 #[cfg(test)]
 mod testkit;
 pub mod verdicts;
+pub mod web;
 
 pub const VERSION: &str = match option_env!("VETRINA_VERSION") {
     Some(version) if !version.is_empty() => version,

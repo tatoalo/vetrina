@@ -10,11 +10,11 @@ use crate::jellyfin::Image;
 use crate::model::ItemId;
 use crate::state::{StateError, StateStore};
 
-const ROTATION_FILE: &str = "posters/state.json";
-const POOLS_FILE: &str = "posters/pools.json";
-const ORIGINALS_DIR: &str = "posters/originals";
+pub(crate) const ROTATION_FILE: &str = "posters/state.json";
+pub(crate) const POOLS_FILE: &str = "posters/pools.json";
+pub(crate) const ORIGINALS_DIR: &str = "posters/originals";
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Rotation {
     pub items: BTreeMap<ItemId, Entry>,
 }

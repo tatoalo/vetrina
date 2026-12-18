@@ -10,6 +10,7 @@ use crate::app::App;
 use crate::config::Config;
 use crate::jellyfin::{Mode, SUPPORTED_MAJOR_VERSION};
 use crate::job::{Cancel, Job, registry};
+use crate::journal::Trigger;
 use crate::model::ItemKind;
 use crate::report::describe;
 use crate::scheduler::{self, HEARTBEAT_STALE_AFTER};
@@ -191,7 +192,9 @@ async fn once(app: &App, name: &str, dry_run: bool) -> anyhow::Result<ExitCode> 
     let _lock = app.state().try_lock(Lock::Jobs)?;
     let mut ok = true;
     for job in selected {
+        let started = Timestamp::now();
         let report = app.execute(job, dry_run, &Cancel::default()).await;
+        app.record(&report, started, Trigger::Manual);
         print!("{report}");
         ok &= report.is_ok();
     }
