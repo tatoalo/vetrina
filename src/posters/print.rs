@@ -110,11 +110,11 @@ impl Print {
             return distance;
         }
         let forward = 1.0 - aligned(&self.coarse, &other.coarse);
-        if forward > ALIGNED_COARSE {
+        if forward > ALIGNED_COARSE * CUT {
             return distance;
         }
         let aligned = forward.max(1.0 - aligned(&other.coarse, &self.coarse)) / ALIGNED_COARSE;
-        if aligned > 1.0 || aligned >= distance {
+        if aligned > CUT || aligned >= distance {
             return distance;
         }
         let detail = both_ways(&mine, &theirs, |a, b| detail(a, b, &SCALES, &SHIFTS));
