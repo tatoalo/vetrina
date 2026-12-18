@@ -2,8 +2,9 @@
 
 const main = document.getElementById("main");
 const statusBar = document.getElementById("status");
+const pill = document.getElementById("pill");
 const themeButton = document.getElementById("theme");
-const foot = document.getElementById("foot");
+const footText = document.getElementById("foot-text");
 const SVG = "http://www.w3.org/2000/svg";
 const CHUNK = 96;
 const REFRESH = 60000;
@@ -30,8 +31,17 @@ try {
 const PROVIDERS = { TheMovieDb: ["TMDb", "s1"], Fanart: ["Fanart", "s2"], TheTVDB: ["TheTVDB", "s3"] };
 const STATES = { changed: "New poster", never_changed: "Original", held: "Held", kept: "Kept by hand", failed: "Failed", no_poster: "No poster" };
 const READY = { ready: "pool ready", refresh: "pool is refreshed first", lookup: "posters are looked up first", single: "only one poster" };
-const ACTIONS = { rotate: "New poster", keep: "Kept", restore: "Restored", classify: "Classified", write: "Wrote", create: "Created", add: "Added to", remove: "Removed from", delete: "Deleted" };
+const ACTIONS = { pool: "Pool refreshed", rotate: "New poster", keep: "Kept", restore: "Restored", classify: "Classified", write: "Wrote", create: "Created", add: "Added to", remove: "Removed from", delete: "Deleted" };
 const STATUS = { 0: "vetrina did not answer.", 400: "The request was refused.", 404: "Not found.", 500: "vetrina could not read its state.", 502: "A service vetrina depends on failed.", 503: "vetrina is unavailable right now." };
+const TRIGGERS = { manual: ["by hand", "started by hand"], dashboard: ["from the dashboard", "started from the dashboard"] };
+const REFUSED = {
+  0: "No answer from vetrina. Check the connection and try again.",
+  403: "vetrina refused the action from this page. Reload the page and try again.",
+  404: "vetrina no longer knows this title. It may have left the library.",
+  405: "Actions are turned off on this server.",
+  502: "Jellyfin did not answer, so nothing was refreshed. Try again in a moment.",
+  503: "vetrina is unavailable right now. Try again in a moment.",
+};
 const ICONS = {
   sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4",
   moon: "M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z",
@@ -45,14 +55,21 @@ const ICONS = {
   clock: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5V12l3 2",
   eye: "M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12zM12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z",
   search: "M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5 20 20",
+  refresh: "M20 11a8 8 0 0 0-14.3-4.9L4 8M4 4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16M20 20v-4h-4",
 };
 
 const good = new Map();
 const sigs = new WeakMap();
 const flipped = new Set();
-const fulls = new Set();
 const opened = new Set();
 const comparing = new Set();
+const seenJobs = new Set();
+const poolBusy = new Set();
+const poolNotes = new Map();
+const pools = { s: null, timer: 0, done: false, asked: false };
+const sheet = { el: null, opener: null, act: "", mode: "", parts: null };
+let lastPaint = null;
+let statusSig = "";
 let skew = 0;
 let overview = null;
 let staleSince = null;
@@ -249,6 +266,32 @@ async function get(path) {
   return body;
 }
 
+async function post(path) {
+  let res;
+  try {
+    res = await fetch(path, { method: "POST", cache: "no-store", headers: { accept: "application/json", "X-Vetrina-Action": "1" } });
+  } catch (error) {
+    throw new Fault(0, "");
+  }
+  let body = null;
+  try {
+    body = await res.json();
+  } catch (error) {
+    body = null;
+  }
+  if (!res.ok) {
+    const fault = new Fault(res.status, body && typeof body.error === "string" ? body.error : "");
+    fault.busy = body && typeof body.busy === "string" ? body.busy : "";
+    throw fault;
+  }
+  return body || {};
+}
+
+function refusal(e) {
+  if (e.status === 409) return "A job is running" + (e.busy ? ": " + jobName(e.busy) : "") + ". Try again when it is done.";
+  return REFUSED[e.status] || "The refresh failed (error " + e.status + ")" + (e.message ? ": " + e.message : ".");
+}
+
 async function fetchAll(paths) {
   const out = {};
   await Promise.all(Object.entries(paths).map(async ([key, path]) => {
@@ -299,38 +342,20 @@ function collage(list, name, cls) {
   return h("div", { class: "print collage" + (cls ? " " + cls : ""), role: "img", "aria-label": name }, picks.map((m) => picture(Object.assign({ alt: "" }, sized(m.id, m.tag, "(min-width: 900px) 140px, 30vw")), (event) => event.currentTarget.replaceWith(h("span")))));
 }
 
-function remote(p, name, cls) {
-  if (p && p.picture && p.key) {
-    return h("div", { class: "print" + (cls ? " " + cls : "") }, picture({ alt: name, src: "img/remote/" + encodeURIComponent(p.key) }));
-  }
-  return tile(p, name, cls);
-}
-
-function full(box, key, name) {
-  box.classList.remove("tile");
-  box.replaceChildren(picture({ alt: name, loading: "eager", src: "img/remote/" + encodeURIComponent(key) + "?full=1" }));
+function remote(p, name, cls, large) {
+  if (!p || !p.key) return tile(p, name, cls);
+  const box = h("div", { class: "print" + (cls ? " " + cls : "") });
+  const attrs = { alt: name, src: "img/remote/" + encodeURIComponent(p.key) + (large ? "?full=1" : "") };
+  if (large) attrs.loading = "eager";
+  box.append(picture(attrs, () => box.replaceWith(tile(p, name, cls))));
+  return box;
 }
 
 function tile(p, name, cls) {
-  const box = h("div", { class: "print tile" + (cls ? " " + cls : ""), role: "group", "aria-label": name });
-  if (p && p.key && fulls.has(p.key)) {
-    full(box, p.key, name);
-    return box;
-  }
-  add(box, [
-    h("span", { class: "tp" }, p ? provider(p.provider) : "Unknown"),
-    p && p.language != null ? h("span", { class: "tl" }, language(p.language)) : null,
-    size(p) ? h("span", { class: "tz" }, size(p)) : null,
-  ]);
-  if (p && p.key && !cls) {
-    const button = h("button", { type: "button", class: "mini", "aria-label": "Load the full-size poster: " + name }, "Full size");
-    button.addEventListener("click", () => {
-      fulls.add(p.key);
-      full(box, p.key, name);
-    });
-    box.append(button);
-  }
-  return box;
+  return h("div", { class: "print tile" + (cls ? " " + cls : ""), role: "img", "aria-label": name + (p ? ": " + describe(p) : "") },
+    h("span", { class: "tp", "aria-hidden": "true" }, p ? provider(p.provider) : "Unknown"),
+    p && p.language != null ? h("span", { class: "tl", "aria-hidden": "true" }, language(p.language)) : null,
+    size(p) ? h("span", { class: "tz", "aria-hidden": "true" }, size(p)) : null);
 }
 
 function original(id, name) {
@@ -370,14 +395,16 @@ function note(text, cls) {
   return h("p", { class: "note" + (cls ? " " + cls : ""), text });
 }
 
-function block(key, sig, cls, title, meta, body) {
+function block(key, sig, cls, title, meta, body, tools) {
   return {
     key,
     sig: JSON.stringify(sig),
     build() {
       const id = "h-" + key;
+      const head = [h("h2", { id }, title), meta ? h("p", { class: "meta" }, meta()) : null];
+      const extra = tools ? tools() : null;
       return h("section", { class: "card " + (cls || ""), "aria-labelledby": id },
-        h("div", { class: "sh" }, h("h2", { id }, title), meta ? h("p", { class: "meta" }, meta()) : null),
+        extra ? h("div", { class: "sh tools" }, h("div", null, head), extra) : h("div", { class: "sh" }, head),
         body());
     },
   };
@@ -399,8 +426,11 @@ function paint(root, list) {
       const fresh = s.build();
       fresh.dataset.key = s.key;
       sigs.set(fresh, s.sig);
+      const held = n && n.contains(document.activeElement) ? document.activeElement.dataset.act : "";
       if (n) n.replaceWith(fresh);
       n = fresh;
+      const again = held && fresh.querySelector("[data-act='" + held + "']");
+      if (again) again.focus();
     }
     keep.add(n);
     const at = root.children[i];
@@ -431,6 +461,9 @@ function jellyfinBanner(j) {
 function renderStatus() {
   const o = overview;
   const kids = [];
+  const sig = JSON.stringify([o && (o.v ? [o.v.dry_run, o.v.jellyfin, o.v.heartbeat_secs > 180, o.v.heartbeat_secs == null, o.v.jobs, o.v.version, o.v.timezone, o.v.actions] : o.e.message), staleSince]);
+  if (sig === statusSig) return;
+  statusSig = sig;
   if (!o) {
     statusBar.replaceChildren(chip("Connecting…", "quiet", "clock"));
     return;
@@ -455,7 +488,11 @@ function renderStatus() {
   }
   if (staleSince) kids.push(chip("Refresh failed, showing data from " + F.time.format(new Date(staleSince)), "warn", "warn"));
   statusBar.replaceChildren(...kids);
-  foot.replaceChildren(o.v ? "vetrina " + o.v.version + " · server time zone " + o.v.timezone + " · times shown in yours · read-only" : "vetrina · read-only");
+  footText.textContent = o.v ? "vetrina " + o.v.version + " · server time zone " + o.v.timezone + " · times shown in yours" + (o.v.actions ? "" : " · read-only") : "vetrina";
+}
+
+function canAct() {
+  return Boolean(overview && overview.v && overview.v.actions);
 }
 
 function stat(num, lbl, sub, href, cls) {
@@ -556,12 +593,12 @@ function changedSection(v) {
 function nextCard(t) {
   const name = label(t);
   const n = t.next_try;
-  const big = n && n.picture ? remote(n, "Planned poster for " + name) : art(t.id, t.tag, name, "(min-width: 900px) 130px, 30vw");
+  const big = n && n.key ? remote(n, "Planned poster for " + name) : art(t.id, t.tag, name, "(min-width: 900px) 130px, 30vw");
   return h("li", { class: "pc" },
     h("a", { class: "stack", href: "#/title/" + encodeURIComponent(t.id), "aria-label": titled(t) + (n ? ", next poster " + describe(n) : "") },
       big,
-      n && n.picture ? art(t.id, t.tag, "Poster now on " + name, "64px", "pin") : null,
-      n && n.picture ? h("span", { class: "pin-tag" }, "now") : null),
+      n && n.key ? art(t.id, t.tag, "Poster now on " + name, "64px", "pin") : null,
+      n && n.key ? h("span", { class: "pin-tag" }, "now") : null),
     h("a", { class: "nm", href: "#/title/" + encodeURIComponent(t.id) }, name),
     h("p", { class: "sub" }, n ? "next: " + describe(n) : READY[t.pool] || t.pool));
 }
@@ -728,17 +765,28 @@ function sourcesSection(v) {
   const shown = Object.assign({}, v.mix.on_display.providers);
   const originals = shown.original || 0;
   delete shown.original;
-  return block("sources", ["m", v.mix, v.posters.languages], "", "Where posters come from", null, () => h("div", null,
+  const s = pools.s;
+  const running = Boolean(s && s.running);
+  return block("sources", ["m", v.mix, v.posters.languages, v.actions, running, s && s.finished, v.posters.titles], "", "Where posters come from", null, () => h("div", null,
     stackBar("On display now", shown, "poster"),
     originals ? note(plural(originals, "title still wears", "titles still wear") + " the poster it came with.") : null,
     stackBar("Waiting in the pools", v.mix.pools.providers, "poster"),
     h("h3", { class: "sub-h" }, "Languages in the pools"),
     languageBars(v.mix.pools.languages),
-    v.posters.languages && v.posters.languages.length ? note("Preferred, in order: " + v.posters.languages.map(language).join(", ")) : null));
+    v.posters.languages && v.posters.languages.length ? note("Preferred, in order: " + v.posters.languages.map(language).join(", ")) : null,
+    v.actions ? h("div", { class: "acts-row" },
+      running
+        ? h("button", { type: "button", class: "btn", "data-act": "pools", on: { click: (event) => openProgress(event.currentTarget) } }, icon("refresh"), "Refreshing pools: show progress")
+        : h("button", { type: "button", class: "btn", "data-act": "pools", on: { click: (event) => askAll(event.currentTarget, v) } }, icon("refresh"), "Refresh every pool"),
+      s && s.finished && !running ? h("span", { class: "dim" }, "Last full refresh ", stamp(s.finished)) : null) : null));
 }
 
 function fan(members) {
   return h("span", { class: "fan", "aria-hidden": "true" }, (members || []).slice(0, 4).map((m) => art(m.id, m.tag, "", "48px", "fanp")));
+}
+
+function shelfThumb(s) {
+  return s.tag ? art(s.id, s.tag, "", "48px", "cover", () => fan(s.members)) : fan(s.members);
 }
 
 function shelvesSection(res) {
@@ -752,7 +800,7 @@ function shelvesSection(res) {
     else {
       kids.push(h("ul", { class: "rows" }, c.shelves.map((s) => h("li", null,
         h("a", { class: "row", href: "#/shelf/" + encodeURIComponent(s.id) },
-          fan(s.members),
+          shelfThumb(s),
           h("span", { class: "rname" }, s.name || "Unnamed shelf"),
           h("span", { class: "rnum" }, s.members ? nf.format(s.members.length) : "?"))))));
     }
@@ -783,16 +831,23 @@ function outcome(run) {
 
 function scheduleSection(v) {
   return block("jobs", ["j", v.jobs], "", "Schedule", null, () => h("ul", { class: "rows jobs" }, v.jobs.map((j) => h("li", { class: "job" + (j.enabled ? "" : " off") },
-    h("span", { class: "jn" }, jobName(j.name)),
-    h("span", { class: "jc" }, j.enabled ? cadence(j) : "turned off"),
-    h("span", { class: "jx" }, j.enabled && j.next_run ? ["next ", stamp(j.next_run, "when")] : "—"),
-    h("span", { class: "jl" }, j.last_run ? [stamp(j.last_run.started), " · ", outcome(j.last_run)] : h("span", { class: "dim" }, "no run recorded"))))));
+    h("span", { class: "jline" },
+      h("span", { class: "jn" }, jobName(j.name)),
+      h("span", { class: "jc" }, j.enabled ? cadence(j) : "turned off")),
+    h("span", { class: "jline" },
+      h("span", { class: "jx" }, j.enabled && j.next_run ? ["next ", stamp(j.next_run, "when")] : "no next run"),
+      h("span", { class: "jl" }, j.last_run ? ["last ", stamp(j.last_run.started), " · ", outcome(j.last_run)] : h("span", { class: "dim" }, "no run recorded")))))));
+}
+
+function triggerTag(trigger) {
+  return TRIGGERS[trigger] ? h("span", { class: "tag" }, TRIGGERS[trigger][0]) : null;
 }
 
 function runRow(run) {
+  seenJobs.add(run.job);
   return h("li", null, h("a", { class: "row run", href: "#/activity" },
     h("span", { class: "rt" }, stamp(run.started, "when")),
-    h("span", { class: "rname" }, jobName(run.job), run.dry_run ? h("span", { class: "tag" }, "dry run") : null, run.trigger === "manual" ? h("span", { class: "tag" }, "by hand") : null),
+    h("span", { class: "rname" }, h("span", { class: "rj" }, jobName(run.job)), run.dry_run ? h("span", { class: "tag" }, "dry run") : null, triggerTag(run.trigger)),
     outcome(run)));
 }
 
@@ -1017,9 +1072,10 @@ function poolTile(p, i, name) {
   if (p.next_try) flags.push(chip("Next", "acc", "arrow"));
   if (p.jellyfin_pick) flags.push(chip("Jellyfin's pick", "", "star"));
   return h("li", { class: "pc" + (p.on_display ? " current" : "") },
-    h("span", { class: "idx" }, String(i + 1)),
-    remote(p, "Pool poster " + (i + 1) + " for " + name),
-    flags.length ? h("p", { class: "flags" }, flags) : null,
+    h("div", { class: "pp" },
+      h("span", { class: "idx" }, String(i + 1)),
+      remote(p, "Pool poster " + (i + 1) + " for " + name),
+      flags.length ? h("p", { class: "flags" }, flags) : null),
     h("p", { class: "sub" }, describe(p)),
     size(p) ? h("p", { class: "sub dim" }, size(p)) : null);
 }
@@ -1028,17 +1084,18 @@ function historyItem(e, name) {
   const pics = e.poster ? h("span", { class: "hpics" }, e.replaced && e.replaced !== "original" ? remote(e.replaced, "Before", "thumb") : null, e.replaced && e.replaced !== "original" ? icon("arrow") : null, remote(e.poster, "After", "thumb")) : null;
   return h("li", { class: "hist" }, pics,
     h("div", null,
-      h("p", null, h("strong", null, ACTIONS[e.action] || e.action), " · ", stamp(e.at, "when"), e.dry_run ? h("span", { class: "tag" }, "dry run") : null, e.trigger === "manual" ? h("span", { class: "tag" }, "by hand") : null),
+      h("p", null, h("strong", null, ACTIONS[e.action] || e.action), " · ", stamp(e.at, "when"), e.dry_run ? h("span", { class: "tag" }, "dry run") : null, triggerTag(e.trigger)),
       e.detail ? h("p", { class: "sub" }, e.detail) : null,
       was(e.replaced) ? h("p", { class: "sub dim" }, was(e.replaced)) : null,
       h("p", { class: "sub dim" }, jobName(e.job))));
 }
 
-function compareBlock(t, name) {
+function compareBlock(t, name, sharpen) {
   const holder = h("figure");
   const button = h("button", { type: "button", class: "btn", "aria-expanded": "false" }, icon("flip"), h("span", null, "Compare with the saved original"));
   const set = (on) => {
     if (on && !holder.firstChild) holder.append(original(t.id, name), h("figcaption", null, "Original · " + megabytes(t.original.bytes || 0)));
+    if (on && sharpen) sharpen();
     holder.hidden = !on;
     if (holder.parentNode) holder.parentNode.dataset.n = holder.parentNode.querySelectorAll("figure:not([hidden])").length;
     button.setAttribute("aria-expanded", String(on));
@@ -1073,10 +1130,14 @@ function titleView(d, r) {
     key: "t-hero",
     sig: JSON.stringify(["h", t.id, t.tag, t.name, t.state, t.changed, t.due, t.provider, t.language, t.original, t.kind, t.year]),
     build() {
-      const cmp = t.original && t.original.saved ? compareBlock(t, name) : null;
-      const now = h("figure", null, art(t.id, t.tag, name, "(min-width: 900px) 280px, 60vw", "big"), h("figcaption", null, "Now"));
       const coming = t.pool && t.pool.posters.find((p) => p.next_try);
-      const next = coming ? h("figure", null, remote(coming, "Next poster for " + name, "big"), h("figcaption", null, "Next" + (t.due ? ", " + dayWord(t.due) : "") + " · " + describe(coming))) : null;
+      const nextArt = coming ? remote(coming, "Next poster for " + name, "big") : null;
+      const sharpen = () => {
+        if (nextArt && nextArt.parentNode) nextArt.replaceWith(remote(coming, "Next poster for " + name, "big", true));
+      };
+      const cmp = t.original && t.original.saved ? compareBlock(t, name, coming && coming.key ? sharpen : null) : null;
+      const now = h("figure", null, art(t.id, t.tag, name, "(min-width: 900px) 280px, 60vw", "big"), h("figcaption", null, "Now"));
+      const next = coming ? h("figure", null, nextArt, h("figcaption", null, "Next" + (t.due ? ", " + dayWord(t.due) : "") + " · " + describe(coming))) : null;
       const el = h("section", { class: "hero wide window" },
         backLink("#/wall"),
         h("div", { class: "frames", "data-n": next ? 2 : 1 }, now, next, cmp ? cmp.holder : null),
@@ -1089,14 +1150,26 @@ function titleView(d, r) {
     },
   };
   const pool = t.pool;
-  const poolSec = block("t-pool", ["p", pool, t.state], "wide", "The pool", pool ? () => [plural(pool.posters.length, "poster", "posters") + " · fetched ", stamp(pool.fetched)] : null, () => {
-    if (!pool) return blank("No pool yet.", "vetrina looks up posters the next time this title is due.");
+  const said = poolNotes.get(t.id);
+  const busy = poolBusy.has(t.id);
+  const poolSec = block("t-pool", ["p", pool, t.state, canAct(), busy, said], "wide", "The pool", pool ? () => [plural(pool.posters.length, "poster", "posters") + " · fetched ", stamp(pool.fetched)] : null, () => {
     const kids = [];
+    if (said) kids.push(h("p", { class: "pnote" + (said.ok ? "" : " bad") }, icon(said.ok ? "check" : "warn"), h("span", null, said.text)));
+    if (!pool) {
+      kids.push(blank("No pool yet.", "vetrina looks up posters the next time this title is due."));
+      return h("div", null, kids);
+    }
     if (!pool.usable) kids.push(note("This pool is due for a refresh: the next run looks the posters up again before it picks one.", "warnnote"));
     if (["held", "kept", "no_poster"].includes(t.state)) kids.push(note("vetrina does not rotate this title (" + (STATES[t.state] || t.state).toLowerCase() + ")."));
     kids.push(h("ol", { class: "prints pool" }, pool.posters.map((p, i) => poolTile(p, i, name))));
     return h("div", null, kids);
-  });
+  }, canAct() ? () => {
+    const ic = icon("refresh");
+    if (busy) ic.classList.add("spin");
+    return h("button", { type: "button", class: "btn", "data-act": "pool", "aria-disabled": busy ? "true" : null, on: { click: (event) => {
+      if (!poolBusy.has(t.id)) askOne(event.currentTarget, t, name);
+    } } }, ic, busy ? "Refreshing…" : "Refresh pool");
+  } : null);
   const histSec = block("t-hist", ["h", t.history], "", "History", null, () => t.history.length
     ? h("ol", { class: "rows hlist" }, t.history.map((e) => historyItem(e, name)))
     : blank("No change recorded for this title.", "The journal starts with this release."));
@@ -1134,6 +1207,15 @@ function members(list, unknown) {
   return h("ol", { class: "prints wallgrid" }, list.map(memberCard));
 }
 
+function cover(c, name) {
+  const pile = () => collage(c.members, name, "big");
+  return c.tag ? art(c.id, c.tag, name, "(min-width: 900px) 280px, 60vw", "big", pile) : pile();
+}
+
+function blurb(text) {
+  return text ? h("p", { class: "blurb" }, text) : null;
+}
+
 function backLink(fallback) {
   const a = h("a", { href: fallback }, icon("back"), "Back");
   a.addEventListener("click", (event) => {
@@ -1160,11 +1242,12 @@ function seasonView(d, r) {
       key: "se-hero",
       sig: JSON.stringify(["se", s, all.today, all.enabled]),
       build: () => h("section", { class: "hero wide window" }, backLink("#/"),
-        h("div", { class: "frames", "data-n": 1 }, c ? art(c.id, null, s.name + " collection", "(min-width: 900px) 280px, 60vw", "big", () => collage(c.members, s.name + " collection", "big")) : h("div", { class: "print tile big" }, h("span", { class: "tp" }, s.name), h("span", { class: "tl" }, "no collection"))),
+        h("div", { class: "frames", "data-n": 1 }, c ? cover(c, s.name + " collection") : h("div", { class: "print tile big" }, h("span", { class: "tp" }, s.name), h("span", { class: "tl" }, "no collection"))),
         h("div", { class: "facts" },
           h("h1", { tabindex: "-1" }, s.name),
           h("p", { class: "lead" + (s.active ? " live" : "") }, s.active ? icon("check") : icon("clock"), all.enabled ? seasonState(s) : "seasons are turned off"),
           s.active && o ? meter(o.day / o.days, "day " + o.day + " of " + o.days) : null,
+          c ? blurb(c.overview) : null,
           h("dl", null,
             o ? h("div", null, h("dt", null, "Window"), h("dd", null, F.dm.format(day(o.from)) + " – " + F.dm.format(day(o.until)) + " · " + plural(o.days, "day", "days"))) : null,
             h("div", null, h("dt", null, "Rule"), h("dd", null, h("code", null, s.window || "none"))),
@@ -1188,12 +1271,13 @@ function shelfView(d, r) {
     jellyfinBanner(c.jellyfin),
     {
       key: "sf-hero",
-      sig: JSON.stringify(["sf", s.id, s.name, s.created_at, c.model, s.members && s.members.slice(0, 4), s.members && s.members.length, others.map((x) => [x.id, x.name])]),
+      sig: JSON.stringify(["sf", s.id, s.name, s.created_at, s.tag, s.overview, c.model, s.members && s.members.slice(0, 4), s.members && s.members.length, others.map((x) => [x.id, x.name])]),
       build: () => h("section", { class: "hero wide window" }, backLink("#/"),
-        h("div", { class: "frames", "data-n": 1 }, collage(s.members, s.name, "big")),
+        h("div", { class: "frames", "data-n": 1 }, cover(s, s.name)),
         h("div", { class: "facts" },
           h("h1", { tabindex: "-1" }, s.name),
           h("p", { class: "lead" }, "Built by ", h("code", null, c.model), " · ", stamp(s.created_at, "when"), s.members ? " · " + plural(s.members.length, "title", "titles") : ""),
+          blurb(s.overview),
           others.length ? h("p", { class: "shelfchips" }, "Other shelves: ", others.map((x) => h("a", { class: "chip", href: "#/shelf/" + encodeURIComponent(x.id) }, x.name))) : null)),
     },
     block("sf-members", ["sfm", s.members], "wide", "On the shelf", null, () => members(s.members)),
@@ -1201,13 +1285,19 @@ function shelfView(d, r) {
 }
 
 function changeList(run) {
-  const swaps = run.changes.filter((c) => c.poster);
-  const rest = run.changes.filter((c) => !c.poster);
+  const swaps = run.changes.filter((c) => c.poster && c.action !== "pool");
+  const pooled = run.changes.filter((c) => c.action === "pool");
+  const rest = run.changes.filter((c) => !c.poster && c.action !== "pool");
   const kids = [];
+  if (pooled.length) {
+    const line = (c) => h("li", null, c.item ? h("a", { href: "#/title/" + encodeURIComponent(c.item) }, c.subject) : h("span", null, c.subject), c.detail ? h("span", { class: "dim" }, " · " + c.detail) : null);
+    kids.push(h("ul", { class: "rows changes pooled" }, pooled.slice(0, 6).map(line)));
+    if (pooled.length > 6) kids.push(details("run-" + run.started + run.job + "-pools", "Show " + plural(pooled.length - 6, "more title", "more titles"), h("ul", { class: "rows changes pooled" }, pooled.slice(6).map(line))));
+  }
   if (swaps.length) {
     const cards = swaps.map((c) => {
       const name = c.subject;
-      const inner = [remote(c.poster, name), c.replaced && c.replaced !== "original" && c.replaced.picture ? remote(c.replaced, "Before: " + name, "pin") : null];
+      const inner = [remote(c.poster, name), c.replaced && c.replaced !== "original" && c.replaced.key ? remote(c.replaced, "Before: " + name, "pin") : null];
       return h("li", { class: "pc" },
         c.item ? h("a", { class: "stack", href: "#/title/" + encodeURIComponent(c.item), "aria-label": name }, inner) : h("div", { class: "stack" }, inner),
         h("p", { class: "nm" }, name),
@@ -1250,7 +1340,7 @@ function runCard(run) {
         h("h2", null, jobName(run.job)),
         h("p", { class: "meta" }, stamp(run.started, "both"), " · " + (run.duration_secs < 10 ? run.duration_secs.toFixed(1) : Math.round(run.duration_secs)) + " s"),
         h("p", { class: "tags" },
-          h("span", { class: "tag" }, run.trigger === "manual" ? "started by hand" : "scheduled"),
+          h("span", { class: "tag" }, TRIGGERS[run.trigger] ? TRIGGERS[run.trigger][1] : "scheduled"),
           run.dry_run ? h("span", { class: "tag warn" }, icon("eye"), "dry run") : null,
           outcome(run),
           run.skipped ? h("span", { class: "dim" }, nf.format(run.skipped) + " skipped") : null)),
@@ -1278,7 +1368,10 @@ function activityView(d, r) {
   const errorsOnly = r.q.get("errors") === "1";
   if (res.e) return [failed("act", "The activity", res, "wide")];
   const a = res.v;
-  const jobs = d.overview.v ? d.overview.v.jobs.map((x) => x.name) : [...new Set(a.runs.map((x) => x.job))].sort();
+  for (const x of a.runs) seenJobs.add(x.job);
+  if (job) seenJobs.add(job);
+  const known = d.overview.v ? d.overview.v.jobs.map((x) => x.name) : [];
+  const jobs = known.concat([...seenJobs].filter((x) => !known.includes(x)).sort());
   const runs = a.runs.filter((x) => (!job || x.job === job) && (!errorsOnly || (x.errors || []).length || x.errors_cut));
   const link = (j, e) => {
     const q = new URLSearchParams();
@@ -1313,6 +1406,312 @@ function activityView(d, r) {
     });
   }
   return out;
+}
+
+function say(text) {
+  const el = document.getElementById("say");
+  el.textContent = "";
+  setTimeout(() => {
+    el.textContent = text;
+  }, 60);
+}
+
+function repaint() {
+  if (lastPaint) paint(main, lastPaint.view.render(lastPaint.d, lastPaint.r));
+}
+
+function about(secs) {
+  if (secs < 1) return "under a second";
+  if (secs < 10) return "a few seconds";
+  if (secs < 60) return "under a minute";
+  if (secs < 5400) return "about " + plural(Math.round(secs / 60), "minute", "minutes");
+  return "about " + plural(Math.round(secs / 3600), "hour", "hours");
+}
+
+function lasted(secs) {
+  return secs < 90 ? Math.max(1, Math.round(secs)) + " s" : Math.round(secs / 60) + " min";
+}
+
+function pace() {
+  const s = pools.s;
+  const secs = s && s.started && s.finished && s.total ? (Date.parse(s.finished) - Date.parse(s.started)) / 1000 : 0;
+  return secs > 0 ? secs / s.total : 0.3;
+}
+
+function verdict(r) {
+  if (!r.errors) return { kind: "ok", title: "Pools refreshed", pill: "Pools refreshed" };
+  if (!r.pools) return { kind: "bad", title: "The refresh failed", pill: "Pool refresh failed" };
+  return { kind: "warn", title: "Pools refreshed, with errors", pill: "Pools refreshed, " + plural(r.errors, "error", "errors") };
+}
+
+function sheetEl() {
+  if (sheet.el) return sheet.el;
+  const el = h("dialog", { class: "sheet", "aria-labelledby": "sheet-t", "aria-describedby": "sheet-d" });
+  el.addEventListener("click", (event) => {
+    if (event.target === el) el.close();
+  });
+  el.addEventListener("close", () => {
+    if (sheet.mode === "result") {
+      pools.done = false;
+      renderPill();
+    }
+    sheet.mode = "";
+    sheet.parts = null;
+    let back = sheet.opener && sheet.opener.isConnected && !sheet.opener.closest("[hidden]") ? sheet.opener : null;
+    if (!back && sheet.act) back = main.querySelector("[data-act='" + sheet.act + "']");
+    (back || main).focus();
+  });
+  document.body.append(el);
+  sheet.el = el;
+  return el;
+}
+
+function showSheet(mode, kids) {
+  const el = sheetEl();
+  sheet.mode = mode;
+  sheet.parts = null;
+  el.replaceChildren(h("div", { class: "sheet-in" }, h("div", { class: "grab", "aria-hidden": "true" }), kids));
+  if (!el.open) el.showModal();
+  const first = el.querySelector("[data-first]");
+  if (first) first.focus();
+}
+
+function closeSheet() {
+  if (sheet.el && sheet.el.open) sheet.el.close();
+}
+
+function sheetHead(title, text, kind) {
+  return [
+    h("div", { class: "sicon" + (kind ? " " + kind : ""), "aria-hidden": "true" }, icon(kind === "ok" ? "check" : kind ? "warn" : "refresh")),
+    h("h2", { id: "sheet-t" }, title),
+    h("p", { id: "sheet-d" }, text),
+  ];
+}
+
+function sheetAsk(goText, go) {
+  const problem = h("p", { class: "serr", role: "alert" });
+  const button = h("button", { type: "button", class: "go" }, goText);
+  button.addEventListener("click", async () => {
+    if (button.getAttribute("aria-disabled")) return;
+    button.setAttribute("aria-disabled", "true");
+    problem.replaceChildren();
+    const failed = await go();
+    if (failed && sheet.el.contains(button)) {
+      button.removeAttribute("aria-disabled");
+      problem.replaceChildren(icon("warn"), h("span", null, failed));
+    }
+  });
+  return [problem, h("div", { class: "acts" }, h("button", { type: "button", class: "ghost", "data-first": "", on: { click: closeSheet } }, "Cancel"), button)];
+}
+
+function pills(list) {
+  return h("ul", { class: "pills" }, list.filter(Boolean).map((x) => h("li", null, x)));
+}
+
+function keep(text) {
+  return h("p", { class: "keep" }, icon("check"), h("span", null, text));
+}
+
+function poolResult(r) {
+  const n = Number(r.posters) || 0;
+  if (r.was == null) return "Pool refreshed: " + plural(n, "poster", "posters") + ".";
+  if (!r.was) return "Pool built: " + plural(n, "poster", "posters") + ".";
+  if (r.was === n) return "Pool refreshed: still " + plural(n, "poster", "posters") + ".";
+  return "Pool refreshed: " + plural(n, "poster", "posters") + ", was " + nf.format(r.was) + ".";
+}
+
+function askOne(opener, t, name) {
+  const pool = t.pool;
+  const per = pace();
+  sheet.opener = opener;
+  sheet.act = "pool";
+  showSheet("one", [
+    sheetHead("Refresh the pool for " + name + "?", pool
+      ? "vetrina asks Jellyfin again for every poster on offer and rebuilds this title's " + plural(pool.posters.length, "alternative", "alternatives") + "."
+      : "vetrina asks Jellyfin for every poster on offer and builds this title's pool."),
+    pills([about(per), pool ? "pool built " + rel(Date.parse(pool.fetched)) : "no pool yet"]),
+    keep("The poster on display stays as it is."),
+    sheetAsk("Refresh pool", () => {
+      closeSheet();
+      refreshOne(t);
+      return null;
+    }),
+  ]);
+}
+
+async function refreshOne(t) {
+  poolBusy.add(t.id);
+  poolNotes.delete(t.id);
+  repaint();
+  let said;
+  try {
+    said = { ok: true, text: poolResult(await post("api/titles/" + encodeURIComponent(t.id) + "/pool")) };
+  } catch (e) {
+    said = { ok: false, text: refusal(e) };
+    if (e.status === 405 && overview && overview.v) overview.v.actions = false;
+  }
+  poolBusy.delete(t.id);
+  poolNotes.set(t.id, said);
+  say(said.text);
+  repaint();
+  render(false);
+}
+
+function askAll(opener, v) {
+  const n = v.posters.titles;
+  const per = pace();
+  const next = v.posters.enabled && v.jobs.find((j) => j.name === "posters" && j.enabled && j.next_run);
+  sheet.opener = opener;
+  sheet.act = "pools";
+  showSheet("all", [
+    sheetHead("Refresh every pool?", (n ? "All " + plural(n, "title is", "titles are") : "Every title is") + " looked up again, one after the other." + (next ? " The posters run " + when(Date.parse(next.next_run)) + " then picks from the fresh pools." : "")),
+    pills([n ? plural(n, "title", "titles") : null, n ? about(per * n) : null, "runs in the background"]),
+    keep("No poster changes now. Nothing is written to Jellyfin."),
+    sheetAsk(n ? "Refresh " + plural(n, "pool", "pools") : "Refresh every pool", startAll),
+  ]);
+}
+
+async function startAll() {
+  try {
+    await post("api/pools");
+  } catch (e) {
+    if (e.status === 409 && e.busy === "posters.pools") {
+      await pollPools();
+      progressSheet();
+      return null;
+    }
+    if (e.status === 405 && overview && overview.v) {
+      overview.v.actions = false;
+      repaint();
+    }
+    return refusal(e);
+  }
+  pools.done = false;
+  pools.since = now();
+  pools.s = Object.assign({}, pools.s, { running: true, done: 0, current: null, result: null, finished: null });
+  progressSheet();
+  repaint();
+  pollPools();
+  return null;
+}
+
+function openProgress(opener) {
+  sheet.opener = opener;
+  sheet.act = "pools";
+  if (pools.s && pools.s.running) progressSheet();
+  else resultSheet();
+}
+
+function progressSheet() {
+  const s = pools.s;
+  if (!s || !s.running) {
+    resultSheet();
+    return;
+  }
+  const fill = h("span");
+  const meter = h("div", { class: "pbar", role: "progressbar", "aria-labelledby": "sheet-t", "aria-valuemin": "0" }, fill);
+  const current = h("strong");
+  const count = h("strong");
+  const total = h("span");
+  showSheet("progress", [
+    h("h2", { id: "sheet-t" }, "Refreshing pools"),
+    h("p", { id: "sheet-d" }, "Hiding this sheet does not stop the work: the count stays in the status bar."),
+    meter,
+    h("p", { class: "now" }, h("span", null, "now: ", current), h("span", null, count, total)),
+    h("div", { class: "acts" }, h("button", { type: "button", class: "ghost", "data-first": "", on: { click: closeSheet } }, "Hide")),
+  ]);
+  sheet.parts = { meter, fill, current, count, total };
+  updateProgress();
+}
+
+function updateProgress() {
+  const p = sheet.parts;
+  const s = pools.s;
+  if (sheet.mode !== "progress" || !p || !s) return;
+  const share = s.total ? Math.min(1, s.done / s.total) : 0;
+  p.fill.style.setProperty("--v", share);
+  p.meter.setAttribute("aria-valuemax", String(s.total || 0));
+  p.meter.setAttribute("aria-valuenow", String(s.done || 0));
+  p.current.textContent = s.current || "starting";
+  p.count.textContent = nf.format(s.done || 0);
+  p.total.textContent = " of " + nf.format(s.total || 0);
+}
+
+function resultSheet() {
+  const s = pools.s;
+  const r = s && s.result;
+  if (!r) {
+    closeSheet();
+    return;
+  }
+  const where = h("a", { href: "#/activity?job=posters.pools" }, "Activity");
+  where.addEventListener("click", closeSheet);
+  const took = s.started && s.finished ? (Date.parse(s.finished) - Date.parse(s.started)) / 1000 : 0;
+  const box = (n, text, bad) => h("div", { class: bad ? "bad" : "" }, h("dt", null, bad ? icon("warn") : null, text), h("dd", null, nf.format(n || 0)));
+  const v = verdict(r);
+  const when = ["Finished ", stamp(s.finished, "when"), took > 0 ? " after " + lasted(took) : ""];
+  showSheet("result", [
+    sheetHead(v.title, v.kind === "bad"
+      ? when.concat([" with ", plural(r.errors, "error", "errors"), " and no pool rebuilt. Jellyfin may have been unreachable: the errors are listed under ", where, "."])
+      : when.concat([". The run is listed under ", where, "."]), v.kind),
+    v.kind === "bad" ? null : h("dl", { class: "stat" },
+      box(r.pools, r.pools === 1 ? "pool rebuilt" : "pools rebuilt"),
+      box(r.posters, "posters to choose from"),
+      box(r.errors, r.errors === 1 ? "error" : "errors", r.errors > 0)),
+    h("div", { class: "acts" }, h("button", { type: "button", class: "go", "data-first": "", on: { click: closeSheet } }, "Done")),
+  ]);
+}
+
+async function pollPools() {
+  clearTimeout(pools.timer);
+  pools.timer = 0;
+  pools.asked = true;
+  let s;
+  try {
+    s = await get("api/pools");
+  } catch (e) {
+    if (pools.s && pools.s.running) pools.timer = setTimeout(pollPools, 5000);
+    else if (!pools.s) pools.asked = false;
+    return;
+  }
+  const first = !pools.s;
+  const was = Boolean(pools.s && pools.s.running);
+  if (was && !s.running && pools.since && now() - pools.since < 15000 && !(Date.parse(s.started) >= pools.since - 10000)) {
+    pools.timer = setTimeout(pollPools, 1500);
+    return;
+  }
+  pools.s = s;
+  if (s.running) pools.timer = setTimeout(pollPools, document.visibilityState === "visible" ? 1500 : 6000);
+  if (was && !s.running) {
+    pools.done = Boolean(s.result);
+    say(s.result ? verdict(s.result).title + ": " + plural(s.result.pools, "pool", "pools") + " rebuilt, " + plural(s.result.errors, "error", "errors") + "." : "The pool refresh stopped.");
+    if (sheet.mode === "progress") resultSheet();
+    render(false);
+  } else if (first || was !== s.running) {
+    repaint();
+  }
+  updateProgress();
+  renderPill();
+}
+
+function renderPill() {
+  const s = pools.s;
+  if (s && s.running) {
+    const ic = icon("refresh");
+    ic.classList.add("spin");
+    pill.className = "chip pill";
+    pill.replaceChildren(ic, h("span", null, "Pools " + nf.format(s.done || 0) + " of " + nf.format(s.total || 0)), h("span", { class: "pbar mini", "aria-hidden": "true" }, h("span", { vars: { "--v": s.total ? Math.min(1, s.done / s.total) : 0 } })));
+    pill.setAttribute("aria-label", "Refreshing pools, " + (s.done || 0) + " of " + (s.total || 0) + ". Show the progress");
+    pill.hidden = false;
+  } else if (pools.done && s && s.result) {
+    const v = verdict(s.result);
+    pill.className = "chip pill " + v.kind;
+    pill.replaceChildren(icon(v.kind === "ok" ? "check" : "warn"), h("span", null, v.pill));
+    pill.setAttribute("aria-label", v.pill + ". Show the result");
+    pill.hidden = false;
+  } else {
+    pill.hidden = true;
+  }
 }
 
 const VIEWS = {
@@ -1356,7 +1755,9 @@ async function render(fresh) {
   if (!stale) goodAt = lastLoad;
   staleSince = stale ? goodAt : null;
   renderStatus();
+  if (canAct() && !pools.asked) pollPools();
   main.removeAttribute("aria-busy");
+  lastPaint = null;
   if (!view) {
     paint(main, missing());
   } else if (r.name === "wall") {
@@ -1364,6 +1765,7 @@ async function render(fresh) {
     wallUpdate(false);
   } else {
     paint(main, view.render(d, r));
+    lastPaint = { view, d, r };
   }
   if (fresh) {
     const y = history.state && history.state.y;
@@ -1387,6 +1789,7 @@ function routeChanged() {
     return;
   }
   const fresh = key !== lastRoute;
+  if (fresh) poolNotes.clear();
   if (r.name === "activity" && (fresh || r.q.toString() !== activityFilter)) runLimit = 20;
   activityFilter = r.q.toString();
   lastRoute = key;
@@ -1444,8 +1847,12 @@ window.addEventListener("hashchange", () => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && Date.now() - lastLoad > REFRESH) render(false);
+  if (document.visibilityState !== "visible") return;
+  if (Date.now() - lastLoad > REFRESH) render(false);
+  if (pools.s && pools.s.running) pollPools();
 });
+
+pill.addEventListener("click", () => openProgress(pill));
 
 setInterval(() => {
   if (document.visibilityState === "visible") render(false);
