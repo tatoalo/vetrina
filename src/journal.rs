@@ -39,6 +39,8 @@ pub struct Run {
     pub changed: usize,
     #[serde(default)]
     pub skipped: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub aside: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<Entry>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -77,6 +79,7 @@ impl Run {
             trigger,
             changed: report.changes.len(),
             skipped: report.skipped,
+            aside: report.aside,
             changes: report
                 .changes
                 .iter()

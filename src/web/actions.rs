@@ -51,6 +51,7 @@ pub(super) fn progress(web: &Web) -> Value {
         "result": progress.result.map(|result| json!({
             "pools": result.pools,
             "posters": result.posters,
+            "aside": result.aside,
             "errors": result.errors,
         })),
     })
@@ -181,7 +182,11 @@ async fn refresh_title(web: &Web, id: ItemId) -> Result<Response<Body>, Fault> {
     };
     let answer = match outcome {
         Ok(None) => return Err(Fault::NotFound),
-        Ok(Some((was, posters))) => Ok(respond(json!({ "posters": posters, "was": was }))),
+        Ok(Some(rebuilt)) => Ok(respond(json!({
+            "posters": rebuilt.posters,
+            "aside": rebuilt.aside,
+            "was": rebuilt.was,
+        }))),
         Err(error) => {
             let text = format!("cannot refresh the poster pool: {}", describe(&error));
             report.error(&text);

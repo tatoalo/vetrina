@@ -83,7 +83,11 @@ impl Snapshot {
         for poster in pools
             .iter()
             .flat_map(|pools| pools.items.values())
-            .flat_map(|pool| &pool.posters)
+            .flat_map(|pool| {
+                pool.posters
+                    .iter()
+                    .chain(pool.aside.iter().map(|aside| &aside.poster))
+            })
         {
             remote.insert(
                 key(&poster.url),

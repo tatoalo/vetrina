@@ -11,7 +11,7 @@ use crate::jellyfin::ItemSummary;
 use crate::journal::{Entry as Logged, Journal, Run};
 use crate::model::{CollectionId, ItemId};
 use crate::posters::Title;
-use crate::posters::plan::{Calendar, Night, Outlook, Readiness};
+use crate::posters::plan::{Calendar, Night, Outlook, Readiness, choose};
 use crate::posters::pool::{Pool, Poster};
 use crate::posters::store::{Entry, Rotation};
 use crate::schedule::Schedule;
@@ -211,14 +211,13 @@ pub(super) async fn overview(web: &Web) -> Result<Value, Fault> {
                 let title = catalogue.titles.get(index)?;
                 let about = catalogue.about.get(index)?;
                 let entry = rotation.items.get(&title.id);
-                let current = entry.and_then(|entry| entry.url.as_deref());
                 let pool = snap.usable_pools().get(&title.id);
                 let next = pool
                     .filter(|pool| {
                         Readiness::of(Some(pool), &calendar, config.pool_refresh_days)
                             == Readiness::Ready
                     })
-                    .and_then(|pool| pool.next(current));
+                    .and_then(|pool| choose(pool, entry, title.tag.as_deref()));
                 Some(json!({
                     "id": title.id,
                     "name": about.name,
@@ -300,6 +299,7 @@ pub(super) async fn overview(web: &Web) -> Result<Value, Fault> {
         "mix": {
             "on_display": mix(shown.into_iter()),
             "pools": mix(in_pools),
+            "aside": snap.pools().values().map(|pool| pool.aside.len()).sum::<usize>(),
         },
         "recent": recent,
         "due": due,
@@ -512,7 +512,8 @@ pub(super) async fn title(web: &Web, id: ItemId) -> Result<Value, Fault> {
     let pool = snap.pools().get(&id).map(|pool| {
         let usable = snap.usable_pools().contains_key(&id)
             && Readiness::of(Some(pool), &calendar, config.pool_refresh_days) == Readiness::Ready;
-        let next = pool.next(current).filter(|_| usable && rotates);
+        let tag = known.and_then(|(title, _)| title.tag.as_deref());
+        let next = choose(pool, entry, tag).filter(|_| usable && rotates);
         let posters: Vec<Value> = pool
             .posters
             .iter()
@@ -536,10 +537,23 @@ pub(super) async fn title(web: &Web, id: ItemId) -> Result<Value, Fault> {
                 shown
             })
             .collect();
+        let aside: Vec<Value> = pool
+            .aside
+            .iter()
+            .map(|aside| {
+                let mut shown = pooled(&aside.poster);
+                if let Some(fields) = shown.as_object_mut() {
+                    fields.insert("alike".into(), key_text(&aside.alike).into());
+                    fields.insert("distance".into(), aside.distance.into());
+                }
+                shown
+            })
+            .collect();
         json!({
             "fetched": view.at(pool.fetched),
             "usable": usable,
             "posters": posters,
+            "aside": aside,
         })
     });
 
@@ -630,6 +644,7 @@ fn run_json(run: &Run, snap: &Snapshot, web: &Web, full: bool) -> Value {
         "trigger": run.trigger,
         "changed": run.changed,
         "skipped": run.skipped,
+        "aside": run.aside,
         "errors": run.errors.len().saturating_add(run.errors_cut),
     });
     if full && let Some(fields) = value.as_object_mut() {

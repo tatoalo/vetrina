@@ -5,8 +5,9 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
 use super::Title;
-use super::pool::Pool;
-use super::store::{self, Rotation};
+use super::pool::{Pool, Poster};
+use super::print::Print;
+use super::store::{self, Entry, Rotation};
 use crate::model::ItemId;
 
 #[derive(Debug, Clone)]
@@ -72,6 +73,34 @@ pub(crate) fn spread(id: ItemId) -> u64 {
     store::fnv(id.to_string().as_bytes())
 }
 
+pub(crate) fn on_display<'a>(
+    pool: &'a Pool,
+    entry: Option<&Entry>,
+    tag: Option<&str>,
+) -> Option<&'a Print> {
+    let set = entry
+        .filter(|entry| entry.kept.is_none())
+        .and_then(|entry| Some((entry.changed?, entry.url.as_deref()?)));
+    let by_url = set.and_then(|(_, url)| pool.print_of(url));
+    if set.is_some_and(|(changed, _)| changed > pool.fetched) {
+        return by_url;
+    }
+    pool.shown
+        .as_ref()
+        .filter(|shown| tag == Some(shown.tag.as_str()))
+        .map(|shown| &shown.print)
+        .or(by_url)
+}
+
+pub(crate) fn choose<'a>(
+    pool: &'a Pool,
+    entry: Option<&Entry>,
+    tag: Option<&str>,
+) -> Option<&'a Poster> {
+    let current = entry.and_then(|entry| entry.url.as_deref());
+    pool.choose(current, on_display(pool, entry, tag))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Readiness {
     Ready,
@@ -127,7 +156,14 @@ impl Outlook<'_> {
                 let Some(title) = self.titles.get(index) else {
                     continue;
                 };
-                let ready = Readiness::of(self.pools.get(&title.id), &calendar, self.refresh_days);
+                let pool = self.pools.get(&title.id);
+                let mut ready = Readiness::of(pool, &calendar, self.refresh_days);
+                let chosen = pool.and_then(|pool| {
+                    choose(pool, rotation.items.get(&title.id), title.tag.as_deref())
+                });
+                if ready == Readiness::Ready && chosen.is_none() {
+                    ready = Readiness::Single;
+                }
                 if ready == Readiness::Single {
                     singles += 1;
                 }
@@ -137,10 +173,16 @@ impl Outlook<'_> {
                 picks.push((index, ready));
                 if ready != Readiness::Single {
                     changes += 1;
+                    let url = chosen
+                        .filter(|_| ready == Readiness::Ready)
+                        .map(|poster| poster.url.clone());
                     let entry = rotation.items.entry(title.id).or_default();
                     entry.changed = Some(at);
                     entry.tag.clone_from(&title.tag);
                     entry.failed = None;
+                    if url.is_some() {
+                        entry.url = url;
+                    }
                 }
             }
             nights.push(Night {

@@ -5,8 +5,9 @@ use bytes::Bytes;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
-use super::plan::{Calendar, Outlook, plan, spread};
-use super::pool::{Pool, Rules};
+use super::plan::{Calendar, Outlook, choose, plan, spread};
+use super::pool::{Pool, Poster, Ranking, Rules, Shown, Sorting};
+use super::print::{Print, painted};
 use super::store::{Content, Entry, Rotation, Store};
 use super::{Title, likeness, restore, rotate};
 use crate::config::{Config, HttpConfig};
@@ -39,6 +40,17 @@ fn candidate(
     }
 }
 
+fn build(candidates: Vec<RemoteImage>, rules: Rules<'_>) -> Pool {
+    let ranking = Ranking::of(candidates, rules);
+    let mut sorting = Sorting::new(&ranking);
+    for poster in ranking.posters {
+        if sorting.wants(&poster) {
+            sorting.offer(poster, None);
+        }
+    }
+    sorting.finish(Timestamp::UNIX_EPOCH, None)
+}
+
 #[test]
 fn pools_filter_and_rank_candidates_and_rotate_past_jellyfins_pick() {
     let languages = ["en".to_owned(), String::new()];
@@ -63,29 +75,31 @@ fn pools_filter_and_rank_candidates_and_rotate_past_jellyfins_pick() {
         candidate("liked", Some("en"), (1000, 1500), (5.25, 20)),
         candidate("unrated", None, (1000, 1500), (0.0, 0)),
     ];
-    let pool = Pool::build(candidates, rules, Timestamp::UNIX_EPOCH);
+    let pool = build(candidates, rules);
     let urls: Vec<&str> = pool.posters.iter().map(|p| p.url.as_str()).collect();
     assert_eq!(
         urls,
         ["liked", "popular", "textless", "pick", "tie-b", "tie-a"]
     );
     assert_eq!(pool.jellyfin_pick, Some(3));
-    assert_eq!(pool.next(None).map(|p| p.url.as_str()), Some("tie-b"));
     assert_eq!(
-        pool.next(Some("tie-a")).map(|p| p.url.as_str()),
+        pool.choose(None, None).map(|p| p.url.as_str()),
+        Some("tie-b")
+    );
+    assert_eq!(
+        pool.choose(Some("tie-a"), None).map(|p| p.url.as_str()),
         Some("liked")
     );
     assert_eq!(
-        pool.next(Some("gone")).map(|p| p.url.as_str()),
+        pool.choose(Some("gone"), None).map(|p| p.url.as_str()),
         Some("liked")
     );
 
-    let lonely = Pool::build(
+    let lonely = build(
         vec![candidate("only", Some("en"), (1000, 1500), (1.0, 1))],
         rules,
-        Timestamp::UNIX_EPOCH,
     );
-    assert_eq!(lonely.next(None), None);
+    assert_eq!(lonely.choose(None, None), None);
 }
 
 #[test]
@@ -122,7 +136,7 @@ fn pools_mix_providers_in_turns_and_share_the_first_two_languages_three_to_one()
         image("tl-fanart-2", "", "Fanart", Some(2.0), None),
         image("it-tmdb-2", "it", "TheMovieDb", Some(6.0), Some(4)),
     ];
-    let pool = Pool::build(candidates, rules, Timestamp::UNIX_EPOCH);
+    let pool = build(candidates, rules);
     let urls: Vec<&str> = pool.posters.iter().map(|p| p.url.as_str()).collect();
     assert_eq!(
         urls,
@@ -139,6 +153,115 @@ fn pools_mix_providers_in_turns_and_share_the_first_two_languages_three_to_one()
             "it-tvdb-big",
         ]
     );
+}
+
+fn art(seed: u64) -> Print {
+    Print::of_rgb(200, 300, &painted(seed, 200, 300)).expect("print")
+}
+
+#[test]
+fn look_alikes_keep_the_largest_poster_and_the_rest_go_aside() {
+    let languages = ["en".to_owned()];
+    let rules = Rules {
+        languages: &languages,
+        min_width: 600,
+        size: 2,
+    };
+    let candidates = vec![
+        candidate("small-a", Some("en"), (1000, 1500), (9.0, 100)),
+        candidate("other-b", Some("en"), (1000, 1500), (8.0, 100)),
+        candidate("large-a", Some("en"), (2000, 3000), (7.0, 100)),
+        candidate("other-c", Some("en"), (1000, 1500), (6.0, 100)),
+        candidate("tie-a", Some("en"), (2000, 3000), (5.0, 100)),
+        candidate("large-c", Some("en"), (2000, 3000), (4.0, 100)),
+    ];
+    let prints = [
+        ("small-a", 1),
+        ("other-b", 2),
+        ("large-a", 1),
+        ("other-c", 3),
+        ("tie-a", 1),
+        ("large-c", 3),
+    ];
+    let ranking = Ranking::of(candidates, rules);
+    let mut sorting = Sorting::new(&ranking);
+    let mut examined = Vec::new();
+    for poster in ranking.posters {
+        if sorting.wants(&poster) {
+            let seed = prints
+                .iter()
+                .find(|(url, _)| *url == poster.url)
+                .expect("seed")
+                .1;
+            examined.push(poster.url.clone());
+            sorting.offer(poster, Some(art(seed)));
+        }
+    }
+    let pool = sorting.finish(Timestamp::UNIX_EPOCH, None);
+    assert_eq!(
+        examined,
+        ["small-a", "other-b", "large-a", "tie-a", "large-c"]
+    );
+    let kept: Vec<&str> = pool.posters.iter().map(|p| p.url.as_str()).collect();
+    assert_eq!(kept, ["large-a", "other-b"]);
+    let aside: Vec<(&str, &str)> = pool
+        .aside
+        .iter()
+        .map(|aside| (aside.poster.url.as_str(), aside.alike.as_str()))
+        .collect();
+    assert_eq!(aside, [("small-a", "large-a"), ("tie-a", "large-a")]);
+    assert!(pool.aside.iter().all(|aside| Print::alike(aside.distance)));
+    assert_eq!(pool.jellyfin_pick, Some(0));
+    assert_eq!(pool.examined, 5);
+}
+
+#[test]
+fn the_next_poster_passes_over_one_that_looks_like_the_one_on_display() {
+    let languages = ["en".to_owned()];
+    let rules = Rules {
+        languages: &languages,
+        min_width: 600,
+        size: 3,
+    };
+    let candidates = vec![
+        candidate("a", Some("en"), (1000, 1500), (9.0, 100)),
+        candidate("b", Some("en"), (1000, 1500), (8.0, 100)),
+        candidate("c", Some("en"), (1000, 1500), (7.0, 100)),
+    ];
+    let ranking = Ranking::of(candidates, rules);
+    let mut sorting = Sorting::new(&ranking);
+    for (poster, seed) in ranking.posters.into_iter().zip([1, 2, 3]) {
+        sorting.offer(poster, Some(art(seed)));
+    }
+    let shown = Shown {
+        tag: "original".into(),
+        print: Print::of_rgb(90, 128, &painted(1, 90, 128)).expect("print"),
+    };
+    let mut pool = sorting.finish(Timestamp::UNIX_EPOCH, Some(shown));
+    pool.jellyfin_pick = None;
+    let url = |poster: Option<&Poster>| poster.map(|poster| poster.url.clone());
+    let set = |hours: i64| Entry {
+        changed: Some(Timestamp::UNIX_EPOCH + SignedDuration::from_hours(hours)),
+        url: Some("c".into()),
+        ..Entry::default()
+    };
+
+    assert_eq!(url(choose(&pool, None, Some("original"))), Some("b".into()));
+    assert_eq!(url(choose(&pool, None, Some("by hand"))), Some("a".into()));
+    assert_eq!(
+        url(choose(&pool, Some(&set(-1)), Some("original"))),
+        Some("b".into())
+    );
+    assert_eq!(
+        url(choose(&pool, Some(&set(1)), Some("original"))),
+        Some("a".into())
+    );
+    assert_eq!(
+        url(pool.choose(Some("a"), pool.print_of("b"))),
+        Some("c".into())
+    );
+    pool.posters.truncate(2);
+    assert_eq!(url(pool.choose(Some("b"), pool.print_of("a"))), None);
 }
 
 fn title(id: u32, tag: Option<&str>, held: bool) -> Title {

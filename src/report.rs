@@ -70,6 +70,7 @@ pub struct Report {
     pub dry_run: bool,
     pub changes: Vec<Change>,
     pub skipped: u64,
+    pub aside: usize,
     pub errors: Vec<String>,
     pub duration: Duration,
 }
@@ -81,6 +82,7 @@ impl Report {
             dry_run,
             changes: Vec::new(),
             skipped: 0,
+            aside: 0,
             errors: Vec::new(),
             duration: Duration::ZERO,
         }
@@ -107,8 +109,13 @@ impl Report {
     }
 
     pub fn summary(&self) -> String {
+        let aside = if self.aside > 0 {
+            format!(", {} set aside", self.aside)
+        } else {
+            String::new()
+        };
         format!(
-            "{}{}: {} {}, {} skipped, {} {} in {:.1}s",
+            "{}{}: {} {}, {} skipped{aside}, {} {} in {:.1}s",
             self.job,
             if self.dry_run { " (dry run)" } else { "" },
             self.changes.len(),

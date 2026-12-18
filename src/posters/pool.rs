@@ -4,12 +4,15 @@ use std::collections::BTreeMap;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use super::print::Print;
 use crate::jellyfin::RemoteImage;
+use crate::remote::small;
 
 const PRIOR_VOTES: f64 = 5.0;
 const MIN_ASPECT_TENTHS: u64 = 13;
 const MAX_ASPECT_TENTHS: u64 = 18;
 const MAIN_SHARE: usize = 3;
+const EXAMINED_PER_PLACE: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Poster {
@@ -21,9 +24,19 @@ pub struct Poster {
     pub height: u32,
     #[serde(default, rename = "thumb", skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print: Option<Print>,
 }
 
 impl Poster {
+    pub fn pixels(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+
+    pub fn small(&self) -> Option<String> {
+        self.thumbnail.clone().or_else(|| small(&self.url))
+    }
+
     pub fn describe(&self) -> String {
         let language = if self.language.is_empty() {
             "textless"
@@ -45,6 +58,26 @@ pub struct Pool {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jellyfin_pick: Option<usize>,
     pub posters: Vec<Poster>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aside: Vec<Aside>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<Shown>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub examined: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Aside {
+    #[serde(flatten)]
+    pub poster: Poster,
+    pub alike: String,
+    pub distance: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Shown {
+    pub tag: String,
+    pub print: Print,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -57,7 +90,7 @@ pub struct Rules<'a> {
 impl Rules<'_> {
     pub fn fingerprint(&self) -> String {
         format!(
-            "mix{MAIN_SHARE}|thumbs|{}|{}|{}",
+            "mix{MAIN_SHARE}|thumbs|alike|{}|{}|{}",
             self.languages.join(","),
             self.min_width,
             self.size
@@ -71,9 +104,15 @@ struct Ranked {
     poster: Poster,
 }
 
-impl Pool {
-    pub fn build(candidates: Vec<RemoteImage>, rules: Rules<'_>, fetched: Timestamp) -> Self {
-        let jellyfin_first = candidates.first().map(|image| image.url.clone());
+pub struct Ranking {
+    pub posters: Vec<Poster>,
+    first: Option<String>,
+    size: usize,
+}
+
+impl Ranking {
+    pub fn of(candidates: Vec<RemoteImage>, rules: Rules<'_>) -> Self {
+        let first = candidates.first().map(|image| image.url.clone());
         let mut languages: Vec<Vec<Ranked>> = rules.languages.iter().map(|_| Vec::new()).collect();
         for image in candidates {
             if let Some((preference, ranked)) = rank(image, rules) {
@@ -83,25 +122,112 @@ impl Pool {
         let mut turns = languages.into_iter().map(provider_turns);
         let main = turns.next().unwrap_or_default();
         let other = turns.next().unwrap_or_default();
-        let mut posters: Vec<Poster> = Vec::with_capacity(rules.size);
+        let bound = rules.size.saturating_mul(EXAMINED_PER_PLACE);
+        let mut posters: Vec<Poster> = Vec::with_capacity(bound);
         for poster in share(main, other).into_iter().chain(turns.flatten()) {
-            if posters.len() == rules.size {
+            if posters.len() == bound {
                 break;
             }
             if !posters.iter().any(|kept| kept.url == poster.url) {
                 posters.push(poster);
             }
         }
-        let jellyfin_pick =
-            jellyfin_first.and_then(|url| posters.iter().position(|poster| poster.url == url));
         Self {
-            fetched,
-            jellyfin_pick,
             posters,
+            first,
+            size: rules.size,
+        }
+    }
+}
+
+pub struct Sorting {
+    size: usize,
+    first: Option<String>,
+    kept: Vec<Poster>,
+    aside: Vec<Aside>,
+    examined: usize,
+}
+
+impl Sorting {
+    pub fn new(ranking: &Ranking) -> Self {
+        Self {
+            size: ranking.size,
+            first: ranking.first.clone(),
+            kept: Vec::with_capacity(ranking.size),
+            aside: Vec::new(),
+            examined: 0,
         }
     }
 
-    pub fn next(&self, current: Option<&str>) -> Option<&Poster> {
+    pub fn wants(&self, poster: &Poster) -> bool {
+        self.kept.len() < self.size || self.kept.iter().any(|kept| poster.pixels() > kept.pixels())
+    }
+
+    pub fn offer(&mut self, mut poster: Poster, print: Option<Print>) {
+        self.examined += 1;
+        poster.print = print;
+        let alike: Vec<(usize, f32)> = poster.print.as_ref().map_or_else(Vec::new, |print| {
+            self.kept
+                .iter()
+                .enumerate()
+                .filter_map(|(at, kept)| Some((at, kept.print.as_ref()?.distance(print))))
+                .filter(|(_, distance)| Print::alike(*distance))
+                .collect()
+        });
+        let Some(&(at, distance)) = alike.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else {
+            if self.kept.len() < self.size {
+                self.kept.push(poster);
+            }
+            return;
+        };
+        let (kept, aside) = if alike.len() == 1 && poster.pixels() > self.kept[at].pixels() {
+            let replaced = std::mem::replace(&mut self.kept[at], poster);
+            let kept = &self.kept[at];
+            for earlier in self
+                .aside
+                .iter_mut()
+                .filter(|earlier| earlier.alike == replaced.url)
+            {
+                earlier.alike.clone_from(&kept.url);
+                if let Some((before, after)) =
+                    earlier.poster.print.as_ref().zip(kept.print.as_ref())
+                {
+                    earlier.distance = rounded(before.distance(after));
+                }
+            }
+            (kept, replaced)
+        } else {
+            (&self.kept[at], poster)
+        };
+        self.aside.push(Aside {
+            alike: kept.url.clone(),
+            distance: rounded(distance),
+            poster: aside,
+        });
+    }
+
+    pub fn finish(self, fetched: Timestamp, shown: Option<Shown>) -> Pool {
+        let first = self.first.map(|url| {
+            self.aside
+                .iter()
+                .find(|aside| aside.poster.url == url)
+                .map_or(url, |aside| aside.alike.clone())
+        });
+        let jellyfin_pick =
+            first.and_then(|url| self.kept.iter().position(|poster| poster.url == url));
+        Pool {
+            fetched,
+            jellyfin_pick,
+            posters: self.kept,
+            aside: self.aside,
+            shown,
+            examined: self.examined,
+        }
+    }
+}
+
+impl Pool {
+    pub fn choose(&self, current: Option<&str>, shown: Option<&Print>) -> Option<&Poster> {
         let count = self.posters.len();
         if count < 2 {
             return None;
@@ -110,8 +236,40 @@ impl Pool {
             Some(url) => self.posters.iter().position(|poster| poster.url == url),
             None => self.jellyfin_pick,
         };
-        self.posters.get(at.map_or(0, |index| (index + 1) % count))
+        let twin = shown.and_then(|shown| {
+            self.posters
+                .iter()
+                .position(|poster| poster.print.as_ref() == Some(shown))
+        });
+        let start = at.map_or(0, |index| index + 1);
+        (start..start + count)
+            .map(|index| index % count)
+            .filter(|index| Some(*index) != at && Some(*index) != twin)
+            .map(|index| &self.posters[index])
+            .find(|poster| {
+                twin.is_some()
+                    || !shown
+                        .zip(poster.print.as_ref())
+                        .is_some_and(|(shown, print)| Print::alike(shown.distance(print)))
+            })
     }
+
+    pub fn print_of(&self, url: &str) -> Option<&Print> {
+        self.posters
+            .iter()
+            .chain(self.aside.iter().map(|aside| &aside.poster))
+            .find(|poster| poster.url == url)?
+            .print
+            .as_ref()
+    }
+}
+
+fn rounded(distance: f32) -> f32 {
+    (distance * 1000.0).round() / 1000.0
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 fn provider_turns(ranked: Vec<Ranked>) -> Vec<Poster> {
@@ -205,6 +363,7 @@ fn rank(image: RemoteImage, rules: Rules<'_>) -> Option<(usize, Ranked)> {
                 width,
                 height,
                 thumbnail: image.thumbnail_url.filter(|url| !url.trim().is_empty()),
+                print: None,
             },
         },
     ))
