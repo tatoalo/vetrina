@@ -88,6 +88,23 @@ impl View<'_> {
         self.catalogue()?.members(id)
     }
 
+    fn roster(&self, id: CollectionId) -> Option<Value> {
+        let catalogue = self.catalogue()?;
+        let list = catalogue.members(id)?;
+        Some(
+            list.iter()
+                .map(|member| {
+                    json!({
+                        "id": member.id,
+                        "name": member.name,
+                        "year": member.production_year,
+                        "tag": catalogue.get(member.id).and_then(|(title, _)| title.tag.as_deref()),
+                    })
+                })
+                .collect(),
+        )
+    }
+
     fn wall(
         &self,
         id: ItemId,
@@ -170,6 +187,7 @@ pub(super) async fn overview(web: &Web) -> Result<Value, Fault> {
                 "id": id,
                 "name": known.map(|(_, about)| &about.name),
                 "year": known.and_then(|(_, about)| about.year),
+                "tag": known.and_then(|(title, _)| title.tag.as_deref()),
                 "at": view.at(at),
                 "state": state_of(known.map(|(title, _)| title), Some(entry)),
                 "poster": entry.url.as_deref().map(|url| past(url, pool)),
@@ -313,7 +331,7 @@ pub(super) async fn seasons(web: &Web) -> Result<Value, Fault> {
                 json!({
                     "id": recorded.id,
                     "name": recorded.name,
-                    "members": view.members(recorded.id).map(members),
+                    "members": view.roster(recorded.id),
                 })
             });
             json!({
@@ -353,7 +371,7 @@ pub(super) async fn curator(web: &Web) -> Result<Value, Fault> {
                 "id": shelf.id,
                 "name": shelf.name,
                 "created_at": view.at(shelf.created_at),
-                "members": view.members(shelf.id).map(members),
+                "members": view.roster(shelf.id),
             })
         })
         .collect();
@@ -398,16 +416,23 @@ pub(super) async fn activity(web: &Web, query: &str) -> Result<Value, Fault> {
     let number = |name| param(query, name).and_then(|value| value.parse::<usize>().ok());
     let offset = number("offset").unwrap_or(0);
     let limit = number("limit").unwrap_or(PAGE).clamp(1, MAX_PAGE);
-    let runs: Vec<Value> = journal
+    let job = param(query, "job");
+    let failed_only = param(query, "errors") == Some("1");
+    let matching: Vec<&Run> = journal
         .runs
         .iter()
         .rev()
+        .filter(|run| job.is_none_or(|job| run.job == job))
+        .filter(|run| !failed_only || !run.errors.is_empty())
+        .collect();
+    let runs: Vec<Value> = matching
+        .iter()
         .skip(offset)
         .take(limit)
         .map(|run| run_json(run, &snap, web, true))
         .collect();
     Ok(json!({
-        "total": journal.runs.len(),
+        "total": matching.len(),
         "offset": offset,
         "limit": limit,
         "runs": runs,
@@ -695,12 +720,6 @@ fn spans(window: Window, year: i16) -> Vec<Value> {
                 "until": until.min(last).to_string(),
             })
         })
-        .collect()
-}
-
-fn members(list: &[ItemSummary]) -> Value {
-    list.iter()
-        .map(|member| json!({ "id": member.id, "name": member.name, "year": member.production_year }))
         .collect()
 }
 

@@ -149,3 +149,35 @@ async fn error_texts_never_carry_a_secret() {
         assert!(!answer.contains(leaked), "{uri}: {answer}");
     }
 }
+
+#[tokio::test]
+async fn activity_filters_count_only_what_they_keep() {
+    let dir = TempDir::new();
+    let run = |job: &str, errors: Value| json!({ "job": job, "started": "2026-12-18T03:30:00Z", "millis": 1, "trigger": "manual", "errors": errors });
+    let journal = json!({ "runs": [
+        run("posters", json!([])),
+        run("posters", json!(["boom"])),
+        run("seasons", json!(["boom"])),
+    ]});
+    StateStore::open(dir.path())
+        .expect("state")
+        .save(JOURNAL_FILE, &journal)
+        .expect("journal");
+    let web = web(&dir);
+    for (query, total, kept) in [
+        ("", 3, 3),
+        ("job=posters", 2, 2),
+        ("errors=1", 2, 2),
+        ("job=posters&errors=1", 1, 1),
+        ("job=posters&offset=1&limit=5", 2, 1),
+        ("job=unknown", 0, 0),
+    ] {
+        let answer = body(send(&web, Method::GET, &format!("/api/activity?{query}")).await).await;
+        assert_eq!(answer["total"], json!(total), "{query}");
+        assert_eq!(
+            answer["runs"].as_array().map(Vec::len),
+            Some(kept),
+            "{query}"
+        );
+    }
+}
