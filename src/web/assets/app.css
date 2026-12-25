@@ -1201,6 +1201,20 @@ select {
 
 .pool .pc.current .print { outline: 2px solid var(--good); outline-offset: 3px; }
 
+.pacts { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 6px; }
+
+.mini {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--gold);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mini:hover { text-decoration: underline; }
+
 .idx {
   position: absolute;
   top: 6px;

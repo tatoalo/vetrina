@@ -48,8 +48,8 @@ pub(super) fn toggle(web: &Web, body: &[u8]) -> Result<Response<Body>, Fault> {
         enabled: bool,
         setting: String,
     }
-    let toggle: Toggle =
-        serde_json::from_slice(body).map_err(|_| Fault::BadRequest("invalid poster setting"))?;
+    let toggle: Toggle = serde_json::from_slice(body)
+        .map_err(|_| Fault::BadRequest("invalid poster setting".into()))?;
     if web.dry_run || generated::setting(&web.config).as_ref() != Some(&toggle.setting) {
         return Err(Fault::Forbidden(
             "refresh the dashboard to check the current models",
@@ -93,7 +93,7 @@ pub(super) async fn withdraw(web: &Web, id: ItemId, body: &[u8]) -> Result<Respo
         ));
     }
     let request: Withdraw =
-        serde_json::from_slice(body).map_err(|_| Fault::BadRequest("invalid poster key"))?;
+        serde_json::from_slice(body).map_err(|_| Fault::BadRequest("invalid poster key".into()))?;
     let lock = actions::hold(&web.state)?;
     lock.claim(JOB);
     let (started, clock) = (Timestamp::now(), Instant::now());
@@ -110,7 +110,7 @@ pub(super) async fn withdraw(web: &Web, id: ItemId, body: &[u8]) -> Result<Respo
         .and_then(Option::take)
         .filter(|p| p.key == request.key)
         .ok_or(Fault::BadRequest(
-            "the generated poster changed, reload this title",
+            "the generated poster changed, reload this title".into(),
         ))?;
     web.state
         .save(generated::FILE, &art)

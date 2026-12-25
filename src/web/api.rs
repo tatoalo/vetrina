@@ -535,6 +535,7 @@ pub(super) async fn title(web: &Web, id: ItemId) -> Result<Value, Fault> {
             .ok()
             .and_then(|art| art.get(&id))
             .and_then(Option::as_ref);
+        let pinned = entry.and_then(|entry| entry.next.as_deref());
         let posters: Vec<Value> = pool
             .posters
             .iter()
@@ -547,9 +548,14 @@ pub(super) async fn title(web: &Web, id: ItemId) -> Result<Value, Fault> {
                         "withdraw": (web.actions && !web.dry_run).then_some(&print.key)
                     });
                 }
-                shown["on_display"] = (current == Some(poster.url.as_str())).into();
+                let on_display = current == Some(poster.url.as_str());
+                let is_pinned = pinned == Some(poster.url.as_str());
+                shown["on_display"] = on_display.into();
                 shown["next_try"] = next.is_some_and(|next| next.url == poster.url).into();
                 shown["jellyfin_pick"] = (pool.jellyfin_pick == Some(at)).into();
+                shown["pinned"] = is_pinned.into();
+                shown["pick"] = (web.actions && !web.dry_run && rotates && !on_display).into();
+                shown["clear"] = (web.actions && !web.dry_run && is_pinned).into();
                 shown
             })
             .collect();

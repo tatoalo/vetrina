@@ -394,6 +394,111 @@ async fn pool_refresh_links_copies_and_counts_only_winners_after_a_priority_chan
 }
 
 #[tokio::test]
+async fn next_poster_can_be_chosen_cleared_and_applied_now() {
+    use crate::jellyfin::Image;
+    use crate::posters::store::Store;
+    use crate::testkit::{MOVIE_A, fake_jellyfin};
+
+    let dir = TempDir::new();
+    let fallback = fake_jellyfin();
+    let jellyfin = MockServer::start(move |request| {
+        if request.path.ends_with("/RemoteImages") {
+            let images = ["TheMovieDb", "Fanart"].map(|provider| {
+                json!({
+                    "ProviderName": provider, "Language": "en", "Width": 1000, "Height": 1500,
+                    "Url": format!("https://art.invalid/{provider}")
+                })
+            });
+            return Reply::json(json!({"Images": images, "TotalRecordCount": 2}));
+        }
+        fallback(request)
+    })
+    .await;
+    let web = web_at(&dir, jellyfin.url(), Secrets::default(), ACTIONS);
+    let title = format!("/api/titles/{MOVIE_A}");
+    let next = format!("{title}/next");
+    let refreshed =
+        body(act(&web, Method::POST, &format!("{title}/pool"), &FROM_THE_PAGE).await).await;
+    assert_eq!(refreshed["posters"], 2);
+    let detail = body(send(&web, Method::GET, &title).await).await;
+    let target = detail["pool"]["posters"]
+        .as_array()
+        .expect("posters")
+        .iter()
+        .find(|poster| poster["on_display"] == false)
+        .expect("alternative")
+        .clone();
+    let key = target["key"].as_str().expect("key").to_owned();
+    assert_eq!(target["pick"], true);
+    assert_eq!(target["pinned"], false);
+
+    let chosen = submit(&web, &next, json!({"key": key, "apply": false})).await;
+    assert_eq!(chosen.status(), StatusCode::OK);
+    assert_eq!(body(chosen).await["next"], key);
+    let detail = body(send(&web, Method::GET, &title).await).await;
+    let target = detail["pool"]["posters"]
+        .as_array()
+        .expect("posters")
+        .iter()
+        .find(|poster| poster["key"] == key.as_str())
+        .expect("chosen")
+        .clone();
+    assert_eq!(target["pinned"], true);
+    assert_eq!(target["next_try"], true);
+    assert_eq!(target["clear"], true);
+
+    let cleared = submit(&web, &next, json!({"key": null, "apply": false})).await;
+    assert_eq!(cleared.status(), StatusCode::OK);
+    assert_eq!(body(cleared).await["next"], Value::Null);
+    let detail = body(send(&web, Method::GET, &title).await).await;
+    assert!(
+        detail["pool"]["posters"]
+            .as_array()
+            .expect("posters")
+            .iter()
+            .all(|poster| poster["pinned"] == false)
+    );
+
+    let state = StateStore::open(dir.path()).expect("state");
+    Store::new(&state, true)
+        .save_original(
+            crate::model::ItemId::parse(MOVIE_A).expect("id"),
+            &Image {
+                content_type: "image/jpeg".into(),
+                bytes: Bytes::from_static(b"original"),
+            },
+        )
+        .expect("original");
+    let applied = submit(&web, &next, json!({"key": key, "apply": true})).await;
+    assert_eq!(applied.status(), StatusCode::OK);
+    assert_eq!(body(applied).await["applied"], true);
+    let detail = body(send(&web, Method::GET, &title).await).await;
+    let target = detail["pool"]["posters"]
+        .as_array()
+        .expect("posters")
+        .iter()
+        .find(|poster| poster["key"] == key.as_str())
+        .expect("applied");
+    assert_eq!(target["on_display"], true);
+    assert_eq!(target["pinned"], false);
+    assert!(jellyfin.requests().iter().any(|request| {
+        request.method == "POST"
+            && request.path.ends_with("/RemoteImages/Download")
+            && request
+                .param("imageUrl")
+                .is_some_and(|url| url.starts_with("https://art.invalid/"))
+    }));
+    let activity = body(send(&web, Method::GET, "/api/activity?job=posters.next").await).await;
+    let actions: Vec<&str> = activity["runs"][0]["changes"]
+        .as_array()
+        .expect("changes")
+        .iter()
+        .filter_map(|change| change["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"rotate"), "{activity}");
+}
+
+#[tokio::test]
 async fn priority_requires_the_current_known_providers_and_survives_restart() {
     let dir = TempDir::new();
     pool_for_alpha(&dir);

@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use super::plan::{Calendar, Outlook, choose, plan, spread};
 use super::pool::{Pool, Poster, Ranking, Rules, Shown, Sorting};
 use super::print::{Print, painted};
-use super::store::{Content, Entry, Rotation, Store};
-use super::{Title, likeness, restore, rotate};
+use super::store::{Content, Entry, Pools, Rotation, Store};
+use super::{Title, added, likeness, restore, rotate};
 use crate::config::{Config, HttpConfig};
 use crate::http::Http;
 use crate::jellyfin::{Image, Mode, RemoteImage};
@@ -1350,4 +1350,218 @@ async fn broken_generated_posters_fall_back_without_uploading_or_replacing_the_o
             original().bytes
         );
     }
+}
+
+#[test]
+fn a_chosen_next_poster_wins_and_makes_the_title_due() {
+    let languages = ["en".to_owned()];
+    let rules = Rules {
+        languages: &languages,
+        priority: &[],
+        min_width: 600,
+        size: 3,
+        amp: false,
+    };
+    let pool = build(
+        ["a", "b", "c"]
+            .into_iter()
+            .map(|url| candidate(url, Some("en"), (1000, 1500), (8.0, 10)))
+            .collect(),
+        rules,
+    );
+    let now = Timestamp::now();
+    let entry = Entry {
+        changed: Some(now - SignedDuration::from_hours(24)),
+        tag: Some("t".into()),
+        url: Some("a".into()),
+        next: Some("c".into()),
+        ..Entry::default()
+    };
+    assert_eq!(
+        choose(&pool, Some(&entry), Some("t")).map(|poster| poster.url.as_str()),
+        Some("c")
+    );
+    let titles = [title(1, Some("t"), false)];
+    let mut rotation = Rotation::default();
+    rotation.items.insert(titles[0].id, entry.clone());
+    let calendar = Calendar {
+        today: now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+        tz: jiff::tz::TimeZone::UTC,
+    };
+    assert_eq!(plan(&titles, &rotation, &calendar, 7).due, [0]);
+    let mut entry = entry;
+    entry.rotated(now, Some("t".into()), "c".into(), None);
+    assert_eq!(entry.next, None);
+    assert_eq!(entry.url.as_deref(), Some("c"));
+}
+
+#[tokio::test]
+async fn added_job_builds_pools_only_for_titles_missing_from_the_cache() {
+    let dir = TempDir::new();
+    let fallback = fake_jellyfin();
+    let server = MockServer::start(move |request| {
+        if request.path.ends_with("/RemoteImages") {
+            return Reply::json(json!({
+                "Images": [{
+                    "Url": "https://art.invalid/a.jpg", "ProviderName": "TheMovieDb",
+                    "Width": 1000, "Height": 1500, "Language": "en"
+                }],
+                "TotalRecordCount": 1
+            }));
+        }
+        fallback(request)
+    })
+    .await;
+    let ctx = context(
+        &server,
+        &dir,
+        client(&server, &dir, Mode::Live).await,
+        false,
+    );
+    let store = Store::new(ctx.state(), true);
+    let rules = super::rules(&ctx.config().posters);
+    let mut pools = Pools {
+        rules: rules.fingerprint(),
+        items: std::collections::BTreeMap::new(),
+    };
+    for id in [MOVIE_A, MOVIE_C, SERIES_A] {
+        pools
+            .items
+            .insert(ItemId::parse(id).expect("id"), Pool::unfetched());
+    }
+    store.save_pools(&pools).expect("seed pools");
+    let report = added(&ctx).await.expect("added");
+    assert_eq!(report.changes.len(), 1, "{report}");
+    assert_eq!(report.changes[0].action, "pool");
+    assert_eq!(
+        report.changes[0].item,
+        Some(ItemId::parse(MOVIE_B).unwrap())
+    );
+    let saved = store.pools().expect("pools");
+    let pool = &saved.items[&ItemId::parse(MOVIE_B).unwrap()];
+    assert_ne!(pool.fetched, Timestamp::UNIX_EPOCH);
+    assert_eq!(pool.posters.len(), 1);
+    let looked_up: Vec<String> = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.path.ends_with("/RemoteImages"))
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(looked_up, [format!("/Items/{MOVIE_B}/RemoteImages")]);
+}
+
+#[tokio::test]
+async fn a_stale_pool_with_the_same_remote_images_only_gets_retimed() {
+    let dir = TempDir::new();
+    let fallback = fake_jellyfin();
+    let server = MockServer::start(move |request| {
+        if request.path.ends_with("/RemoteImages") {
+            return Reply::json(json!({
+                "Images": [{
+                    "Url": "https://art.invalid/a.jpg", "ProviderName": "TheMovieDb",
+                    "Width": 1000, "Height": 1500, "Language": "en"
+                }],
+                "TotalRecordCount": 1
+            }));
+        }
+        fallback(request)
+    })
+    .await;
+    let ctx = context(
+        &server,
+        &dir,
+        client(&server, &dir, Mode::Live).await,
+        false,
+    );
+    let id = ItemId::parse(MOVIE_A).expect("id");
+    let store = Store::new(ctx.state(), true);
+    let rules = super::rules(&ctx.config().posters);
+    let remote = vec![candidate(
+        "https://art.invalid/a.jpg",
+        Some("en"),
+        (1000, 1500),
+        (8.0, 10),
+    )];
+    let mut pool = build(remote.clone(), rules);
+    pool.source = Some(super::source_key(&remote));
+    let old = ctx.now().timestamp() - SignedDuration::from_hours(24 * 40);
+    pool.fetched = old;
+    let mut copy = pool.posters[0].clone();
+    copy.url = "https://art.invalid/old.jpg".into();
+    pool.aside.push(super::pool::Aside {
+        poster: copy,
+        alike: pool.posters[0].url.clone(),
+        distance: 0.5,
+    });
+    let pools = Pools {
+        rules: rules.fingerprint(),
+        items: std::collections::BTreeMap::from([(id, pool)]),
+    };
+    store.save_pools(&pools).expect("seed pools");
+    let report = rotate(&ctx).await.expect("rotate");
+    assert!(report.errors.is_empty(), "{report}");
+    let saved = store.pools().expect("pools");
+    let refreshed = &saved.items[&id];
+    assert!(refreshed.fetched > old);
+    assert_eq!(refreshed.aside.len(), 1);
+    let requests = server.requests();
+    assert!(requests.iter().all(|request| request.method == "GET"));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == format!("/Items/{MOVIE_A}/RemoteImages"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn rotation_uses_a_chosen_next_poster_and_clears_it() {
+    let dir = TempDir::new();
+    let server = MockServer::start(fake_jellyfin()).await;
+    let ctx = context(
+        &server,
+        &dir,
+        client(&server, &dir, Mode::Live).await,
+        false,
+    );
+    let id = ItemId::parse(MOVIE_A).expect("id");
+    let store = Store::new(ctx.state(), true);
+    let rules = super::rules(&ctx.config().posters);
+    let mut pool = build(
+        ["https://art.invalid/a.jpg", "https://art.invalid/c.jpg"]
+            .into_iter()
+            .map(|url| candidate(url, Some("en"), (1000, 1500), (8.0, 10)))
+            .collect(),
+        rules,
+    );
+    pool.fetched = ctx.now().timestamp();
+    let target = pool.posters[1].url.clone();
+    let mut entry = changed(&pool.posters[0].url, "tag");
+    entry.changed = Some(ctx.now().timestamp());
+    entry.next = Some(target.clone());
+    let mut rotation = Rotation::default();
+    rotation.items.insert(id, entry);
+    store.save_rotation(&rotation).expect("seed rotation");
+    let pools = Pools {
+        rules: rules.fingerprint(),
+        items: std::collections::BTreeMap::from([(id, pool)]),
+    };
+    store.save_pools(&pools).expect("seed pools");
+    store.save_original(id, &original()).expect("original");
+    let report = rotate(&ctx).await.expect("rotate");
+    assert_eq!(report.changes.len(), 1, "{report}");
+    assert_eq!(report.changes[0].action, "rotate");
+    assert_eq!(report.changes[0].swap.as_ref().expect("swap").to, target);
+    let saved = store.rotation().expect("rotation");
+    let entry = &saved.items[&id];
+    assert_eq!(entry.url.as_deref(), Some(target.as_str()));
+    assert_eq!(entry.next, None);
+    let downloads: Vec<String> = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "POST")
+        .filter_map(|request| request.param("imageUrl"))
+        .collect();
+    assert_eq!(downloads, [target]);
 }

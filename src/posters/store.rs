@@ -37,6 +37,8 @@ pub struct Entry {
     pub kept: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 impl Entry {
@@ -52,6 +54,7 @@ impl Entry {
         self.url = Some(url);
         self.content = content;
         self.failed = None;
+        self.next = None;
     }
 
     pub fn fail(&mut self, at: Timestamp, sent: bool) {
