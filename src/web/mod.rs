@@ -331,7 +331,7 @@ impl Web {
 enum Fault {
     NotFound,
     Method,
-    BadRequest(&'static str),
+    BadRequest(String),
     State(String),
     Unavailable(String),
     Upstream(String),
@@ -352,7 +352,7 @@ impl Fault {
                 StatusCode::METHOD_NOT_ALLOWED,
                 "the dashboard is read-only: only GET and HEAD are allowed".to_owned(),
             ),
-            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message.to_owned()),
+            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             Self::State(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
             Self::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             Self::Upstream(message) => (StatusCode::BAD_GATEWAY, message),

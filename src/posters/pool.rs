@@ -65,6 +65,8 @@ pub struct Pool {
     pub aside: Vec<Aside>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shown: Option<Shown>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub examined: usize,
 }
@@ -265,6 +267,7 @@ impl<'a> Sorting<'a> {
             posters: self.kept,
             aside: self.aside,
             shown,
+            source: None,
             examined: self.examined,
         }
     }
@@ -280,6 +283,7 @@ impl Pool {
             posters: Vec::new(),
             aside: Vec::new(),
             shown: None,
+            source: None,
             examined: 0,
         }
     }

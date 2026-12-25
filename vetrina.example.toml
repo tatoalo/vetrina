@@ -16,6 +16,8 @@ retries = 3
 [posters]
 enabled = false
 schedule = "30 4 * * *"
+# Look up poster pools for newly added titles without waiting for the daily run.
+added_schedule = "*/10 * * * *"
 cooldown_days = 7
 max_per_run = 25
 pool_size = 8

@@ -35,13 +35,29 @@ const MISSING_DAYS: i64 = 30;
 const TRIES: usize = 3;
 const SAVE_EVERY: usize = 25;
 pub(crate) const POOLS_JOB: &str = "posters.pools";
+pub(crate) const NEXT_JOB: &str = "posters.next";
 
 pub fn jobs(config: &Config) -> Vec<JobSpec> {
     vec![
         JobSpec::new("posters", &config.schedule, rotate),
+        JobSpec::new("posters.added", &config.added_schedule, added),
         JobSpec::manual("posters.restore", restore),
         JobSpec::manual(POOLS_JOB, pools),
     ]
+}
+
+pub(crate) fn source_key(images: &[jellyfin::RemoteImage]) -> String {
+    let joined = images
+        .iter()
+        .map(|image| image.url.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let content = Content::of(joined.as_bytes());
+    format!("{}:{:016x}", content.size, content.fnv)
+}
+
+fn poster_key(url: &str) -> String {
+    format!("{:016x}", store::fnv(url.as_bytes()))
 }
 
 #[derive(Debug)]
@@ -172,41 +188,76 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
             break;
         }
         let title = &titles[index];
-        let stale = Readiness::of(
+        let readiness = Readiness::of(
             pools.items.get(&title.id),
             &calendar,
             config.pool_refresh_days,
-        )
-        .needs_lookup();
-        if stale && lookups < budget {
-            lookups += 1;
-            let prints = prints.get_or_insert_with(|| Prints::open(&store));
-            match build(
-                ctx.jellyfin(),
-                amp.as_ref(),
-                prints,
-                rules,
-                title,
-                now,
-                &mut report,
-            )
-            .await
+        );
+        if readiness.needs_lookup() && lookups < budget {
+            let mut unchanged = false;
+            if readiness == Readiness::Refresh
+                && let Some(existing) = pools.items.get(&title.id)
             {
-                Ok(pool) => {
-                    report.aside += pool.aside.len();
-                    pools.items.insert(title.id, pool);
-                }
-                Err(error) => {
-                    report.error(format_args!(
-                        "{}: cannot list remote posters: {}",
-                        title.label,
-                        describe(&error)
-                    ));
-                    rotation.items.entry(title.id).or_default().fail(now, false);
-                    if !saved(&store, &rotation, &mut report) {
-                        break;
+                match ctx
+                    .jellyfin()
+                    .remote_images(title.id, ImageType::Primary)
+                    .await
+                {
+                    Ok(remote)
+                        if existing.source.as_deref() == Some(source_key(&remote).as_str()) =>
+                    {
+                        lookups += 1;
+                        if let Some(pool) = pools.items.get_mut(&title.id) {
+                            pool.fetched = now;
+                        }
+                        unchanged = true;
+                        debug!(item = %title.id, "remote posters are unchanged; only the pool date was refreshed");
                     }
-                    continue;
+                    Ok(_) => {}
+                    Err(error) => {
+                        report.error(format_args!(
+                            "{}: cannot list remote posters: {}",
+                            title.label,
+                            describe(&error)
+                        ));
+                        rotation.items.entry(title.id).or_default().fail(now, false);
+                        if !saved(&store, &rotation, &mut report) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if !unchanged {
+                lookups += 1;
+                let prints = prints.get_or_insert_with(|| Prints::open(&store));
+                match build(
+                    ctx.jellyfin(),
+                    amp.as_ref(),
+                    prints,
+                    rules,
+                    title,
+                    now,
+                    &mut report,
+                )
+                .await
+                {
+                    Ok(pool) => {
+                        report.aside += pool.aside.len();
+                        pools.items.insert(title.id, pool);
+                    }
+                    Err(error) => {
+                        report.error(format_args!(
+                            "{}: cannot list remote posters: {}",
+                            title.label,
+                            describe(&error)
+                        ));
+                        rotation.items.entry(title.id).or_default().fail(now, false);
+                        if !saved(&store, &rotation, &mut report) {
+                            break;
+                        }
+                        continue;
+                    }
                 }
             }
         }
@@ -258,7 +309,16 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
             if tries == 1 {
                 attempts += 1;
             }
-            let outcome = apply(ctx, &store, &mut rotation, title, poster, local).await;
+            let outcome = apply(
+                ctx.jellyfin(),
+                ctx.dry_run(),
+                &store,
+                &mut rotation,
+                title,
+                poster,
+                local,
+            )
+            .await;
             let entry = rotation.items.entry(title.id).or_default();
             let blur = match outcome {
                 Ok(applied) => {
@@ -350,6 +410,42 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
     Ok(report)
 }
 
+async fn added(ctx: &Context) -> anyhow::Result<Report> {
+    let config = &effective(&ctx.config().posters, ctx.state())?;
+    let mut report = ctx.report();
+    let mut pooling = Pooling::open(ctx.jellyfin(), ctx.state(), config, !ctx.dry_run());
+    let Some(titles) = scan(&pooling.client, &config.skip_tag, || ctx.cancelled()).await? else {
+        return Ok(report);
+    };
+    let budget = usize::try_from(config.max_per_run).unwrap_or(usize::MAX);
+    let mut built = 0usize;
+    for title in &titles {
+        if ctx.cancelled() || built >= budget {
+            break;
+        }
+        if pooling.pools.items.contains_key(&title.id) || title.held || title.tag.is_none() {
+            continue;
+        }
+        match pooling.rebuild(title, &mut report).await {
+            Ok(_) => {
+                built += 1;
+                if built.is_multiple_of(SAVE_EVERY) {
+                    pooling.store.save_pools(&pooling.pools)?;
+                }
+            }
+            Err(error) => report.error(format_args!(
+                "{}: cannot list remote posters: {}",
+                title.label,
+                describe(&error)
+            )),
+        }
+    }
+    if built > 0 {
+        pooling.save()?;
+    }
+    Ok(report)
+}
+
 async fn build(
     client: &Client,
     amp: Option<&amp::Source>,
@@ -366,7 +462,9 @@ async fn build(
             None => Ok(Vec::new()),
         }
     });
-    let mut candidates = remote?;
+    let remote = remote?;
+    let source = source_key(&remote);
+    let mut candidates = remote;
     match extra {
         Ok(extra) => candidates.extend(extra),
         Err(error) => report.error(format_args!(
@@ -399,7 +497,9 @@ async fn build(
             .map(|print| Shown { tag, print }),
         None => None,
     };
-    Ok(sorting.finish(now, shown))
+    let mut pool = sorting.finish(now, shown);
+    pool.source = Some(source);
+    Ok(pool)
 }
 
 async fn scan(
@@ -519,15 +619,15 @@ struct Applied {
 }
 
 async fn apply(
-    ctx: &Context,
+    jellyfin: &Client,
+    dry_run: bool,
     store: &Store<'_>,
     rotation: &mut Rotation,
     title: &Title,
     poster: &Poster,
     local: Option<Image>,
 ) -> Result<Applied, Failure> {
-    let jellyfin = ctx.jellyfin();
-    keep_original(ctx, store, title)
+    keep_original(jellyfin, store, title)
         .await
         .map_err(|error| Failure { error, sent: false })?;
     let entry = rotation.items.entry(title.id).or_default();
@@ -554,7 +654,7 @@ async fn apply(
         error: anyhow::Error::new(error).context("cannot set the new poster"),
         sent: true,
     })?;
-    if ctx.dry_run() {
+    if dry_run {
         return Ok(Applied::default());
     }
     let (tag, blur) = match jellyfin.item(title.id).await {
@@ -579,12 +679,11 @@ async fn apply(
     Ok(Applied { tag, content, blur })
 }
 
-async fn keep_original(ctx: &Context, store: &Store<'_>, title: &Title) -> anyhow::Result<()> {
+async fn keep_original(client: &Client, store: &Store<'_>, title: &Title) -> anyhow::Result<()> {
     if store.has_original(title.id)? {
         return Ok(());
     }
-    let original = ctx
-        .jellyfin()
+    let original = client
         .image(title.id, ImageType::Primary)
         .await
         .context("cannot read the current poster, so it is left alone")?
@@ -833,6 +932,190 @@ async fn restore(ctx: &Context) -> anyhow::Result<Report> {
         }
     }
     Ok(report)
+}
+
+#[derive(Debug)]
+pub(crate) enum NextError {
+    NotFound,
+    Invalid(String),
+    Apply(String),
+    Jellyfin(jellyfin::Error),
+    State(crate::state::StateError),
+}
+
+impl From<jellyfin::Error> for NextError {
+    fn from(error: jellyfin::Error) -> Self {
+        Self::Jellyfin(error)
+    }
+}
+
+impl From<crate::state::StateError> for NextError {
+    fn from(error: crate::state::StateError) -> Self {
+        Self::State(error)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NextChange {
+    pub(crate) key: Option<String>,
+    pub(crate) applied: bool,
+}
+
+pub(crate) struct NextRequest<'a> {
+    pub(crate) id: ItemId,
+    pub(crate) key: Option<&'a str>,
+    pub(crate) apply: bool,
+}
+
+pub(crate) async fn choose_next(
+    client: &Client,
+    state: &StateStore,
+    config: &Config,
+    live: bool,
+    request: NextRequest<'_>,
+    report: &mut Report,
+) -> Result<NextChange, NextError> {
+    let NextRequest {
+        id,
+        key,
+        apply: apply_now,
+    } = request;
+    let config = effective(config, state)?;
+    let store = Store::new(state, live);
+    let mut rotation = store.rotation()?;
+    let generated = state.load::<generated::Artwork>(generated::FILE)?;
+    let item = client
+        .library_item(id)
+        .await?
+        .filter(|item| matches!(item.kind, ItemKind::Movie | ItemKind::Series))
+        .ok_or(NextError::NotFound)?;
+    let title = Title::new(item, &config.skip_tag);
+    let now = Timestamp::now();
+    let Some(key) = key else {
+        let had = rotation
+            .items
+            .get_mut(&id)
+            .and_then(|entry| entry.next.take())
+            .is_some();
+        if had {
+            store.save_rotation(&rotation)?;
+            report.change(
+                Change::new("next", &title.label)
+                    .item(id)
+                    .detail("Cleared the chosen next poster"),
+            );
+        }
+        return Ok(NextChange {
+            key: None,
+            applied: false,
+        });
+    };
+    if title.held {
+        return Err(NextError::Invalid(
+            "this title is locked or skipped by vetrina".into(),
+        ));
+    }
+    if title.tag.is_none() {
+        return Err(NextError::Invalid(
+            "this title has no poster to rotate".into(),
+        ));
+    }
+    if let Some(entry) = rotation.items.get(&id) {
+        if entry.kept.is_some() {
+            return Err(NextError::Invalid(
+                "this poster was changed by hand and is no longer rotated".into(),
+            ));
+        }
+        if entry.changed.is_some() && entry.tag.as_deref() != title.tag.as_deref() {
+            return Err(NextError::Invalid(
+                "this poster changed outside vetrina and is no longer rotated".into(),
+            ));
+        }
+    }
+    let rules = rules(&config);
+    let pools = match store.pools() {
+        Ok(pools) if pools.rules == rules.fingerprint() => pools,
+        _ => {
+            return Err(NextError::Invalid(
+                "this title's poster pool is not ready; refresh it first".into(),
+            ));
+        }
+    };
+    let pool = pools.items.get(&id).ok_or_else(|| {
+        NextError::Invalid("this title has no poster pool yet; refresh it first".into())
+    })?;
+    let merged = generated::merge(&generated, id, pool);
+    let pool = merged.as_ref().unwrap_or(pool);
+    let poster = pool
+        .posters
+        .iter()
+        .find(|poster| poster_key(&poster.url).eq_ignore_ascii_case(key))
+        .cloned()
+        .ok_or_else(|| {
+            NextError::Invalid("that poster is no longer in the pool; refresh this title".into())
+        })?;
+    let current = rotation
+        .items
+        .get(&id)
+        .filter(|entry| entry.kept.is_none())
+        .and_then(|entry| entry.url.clone());
+    if current.as_deref() == Some(poster.url.as_str()) {
+        return Err(NextError::Invalid(
+            "that poster is already on display".into(),
+        ));
+    }
+    let shown_thumb = current
+        .as_deref()
+        .and_then(|url| pool.find(url))
+        .and_then(|poster| poster.thumbnail.clone());
+    let entry = rotation.items.entry(id).or_default();
+    entry.next = Some(poster.url.clone());
+    store.save_rotation(&rotation)?;
+    report.change(
+        Change::new("next", &title.label)
+            .item(id)
+            .detail(poster.describe()),
+    );
+    if !apply_now {
+        return Ok(NextChange {
+            key: Some(poster_key(&poster.url)),
+            applied: false,
+        });
+    }
+    let local = if poster.url.starts_with(generated::PREFIX) {
+        Some(
+            generated::read(state, &generated, id, &poster.url).map_err(|error| {
+                NextError::Invalid(format!("cannot read the generated poster: {error}"))
+            })?,
+        )
+    } else {
+        None
+    };
+    let outcome = apply(client, !live, &store, &mut rotation, &title, &poster, local).await;
+    let entry = rotation.items.entry(id).or_default();
+    match outcome {
+        Ok(applied) => {
+            entry.rotated(now, applied.tag, poster.url.clone(), applied.content);
+            store.save_rotation(&rotation)?;
+            report.change(
+                Change::new("rotate", &title.label)
+                    .item(id)
+                    .detail(poster.describe())
+                    .swap(current.clone(), poster.url.clone())
+                    .thumbs(shown_thumb, poster.thumbnail.clone()),
+            );
+            Ok(NextChange {
+                key: None,
+                applied: true,
+            })
+        }
+        Err(failure) => {
+            report.error(format_args!("{}: {:#}", title.label, failure.error));
+            entry.fail(now, failure.sent);
+            store.save_rotation(&rotation)?;
+            Err(NextError::Apply(format!("{:#}", failure.error)))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

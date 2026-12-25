@@ -15,7 +15,7 @@ use crate::http::Http;
 use crate::jellyfin::{self, Client, Mode, Settings};
 use crate::journal::{self, Run, Trigger};
 use crate::model::ItemId;
-use crate::posters::{self, POOLS_JOB, Refreshed, Sources, amp};
+use crate::posters::{self, NEXT_JOB, NextError, POOLS_JOB, Refreshed, Sources, amp};
 use crate::report::{Change, Report, describe};
 use crate::state::{Lock, StateError, StateLock, StateStore};
 
@@ -70,6 +70,7 @@ where
         Generation,
         Refresh(ItemId),
         Withdraw(ItemId),
+        Next(ItemId),
     }
     let target = match segments.as_slice() {
         ["api", "pools"] => Action::Pools,
@@ -78,6 +79,7 @@ where
         ["api", "generation"] => Action::Generation,
         ["api", "titles", id, "pool"] => Action::Refresh(item_id(id)?),
         ["api", "titles", id, "withdraw"] => Action::Withdraw(item_id(id)?),
+        ["api", "titles", id, "next"] => Action::Next(item_id(id)?),
         _ => return Err(Fault::Method),
     };
     guard(request.headers())?;
@@ -92,6 +94,7 @@ where
         Action::Generation => super::studio::toggle(web, &body.to_bytes()),
         Action::Refresh(id) => refresh_title(web, id).await,
         Action::Withdraw(id) => super::studio::withdraw(web, id, &body.to_bytes()).await,
+        Action::Next(id) => choose_next(web, id, &body.to_bytes()).await,
     }
 }
 
@@ -158,7 +161,16 @@ async fn connect(
     settings: &Settings,
     state: &StateStore,
 ) -> Result<Client, jellyfin::Error> {
-    Client::connect(http.clone(), settings.clone(), Mode::DryRun, state).await
+    connect_mode(http, settings, state, Mode::DryRun).await
+}
+
+async fn connect_mode(
+    http: &Http,
+    settings: &Settings,
+    state: &StateStore,
+    mode: Mode,
+) -> Result<Client, jellyfin::Error> {
+    Client::connect(http.clone(), settings.clone(), mode, state).await
 }
 
 pub(super) fn record(
@@ -176,6 +188,70 @@ pub(super) fn record(
             http.redact_text(text)
         }),
     );
+}
+
+async fn choose_next(web: &Web, id: ItemId, body: &[u8]) -> Result<Response<Body>, Fault> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Next {
+        key: Option<String>,
+        #[serde(default)]
+        apply: bool,
+    }
+    if web.dry_run {
+        return Err(Fault::Forbidden(
+            "the next poster cannot change during a dry run",
+        ));
+    }
+    let request: Next = serde_json::from_slice(body)
+        .map_err(|_| Fault::BadRequest("invalid next poster".into()))?;
+    let lock = hold(&web.state)?;
+    lock.claim(NEXT_JOB);
+    let (started, clock) = (Timestamp::now(), Instant::now());
+    let mut report = Report::new(NEXT_JOB, false);
+    let mode = if request.apply {
+        Mode::Live
+    } else {
+        Mode::DryRun
+    };
+    let outcome = match connect_mode(&web.http, &web.settings, &web.state, mode).await {
+        Ok(client) => {
+            posters::choose_next(
+                &client,
+                &web.state,
+                &web.config.posters,
+                !web.dry_run,
+                posters::NextRequest {
+                    id,
+                    key: request.key.as_deref(),
+                    apply: request.apply,
+                },
+                &mut report,
+            )
+            .await
+        }
+        Err(error) => Err(NextError::Jellyfin(error)),
+    };
+    let answer = match outcome {
+        Ok(change) => Ok(respond(json!({
+            "next": change.key,
+            "applied": change.applied,
+        }))),
+        Err(NextError::NotFound) => Err(Fault::NotFound),
+        Err(NextError::Invalid(message)) => Err(Fault::BadRequest(message)),
+        Err(NextError::Apply(message)) => Err(Fault::Upstream(message)),
+        Err(NextError::Jellyfin(error)) => {
+            let text = format!("cannot choose the next poster: {}", describe(&error));
+            report.error(&text);
+            Err(match error {
+                jellyfin::Error::State(_) => Fault::State(text),
+                _ => Fault::Upstream(text),
+            })
+        }
+        Err(NextError::State(error)) => Err(Fault::State(error.to_string())),
+    };
+    record(&web.state, &web.http, &mut report, started, clock);
+    answer
 }
 
 async fn refresh_title(web: &Web, id: ItemId) -> Result<Response<Body>, Fault> {
@@ -303,15 +379,15 @@ async fn save_priority(web: &Web, body: &[u8]) -> Result<Response<Body>, Fault> 
     if web.dry_run {
         return Err(Fault::Forbidden("priority cannot change during a dry run"));
     }
-    let order: Order =
-        serde_json::from_slice(body).map_err(|_| Fault::BadRequest("invalid provider order"))?;
+    let order: Order = serde_json::from_slice(body)
+        .map_err(|_| Fault::BadRequest("invalid provider order".into()))?;
     let lock = hold(&web.state)?;
     lock.claim("posters.priority");
     let (started, clock) = (Timestamp::now(), Instant::now());
     let snap = web.snapshot().await?;
     if order.previous != snap.priority {
         return Err(Fault::BadRequest(
-            "the order changed, refresh before saving",
+            "the order changed, refresh before saving".into(),
         ));
     }
     let config = &web.config.posters;
@@ -319,7 +395,7 @@ async fn save_priority(web: &Web, body: &[u8]) -> Result<Response<Body>, Fault> 
     let result = if let Some(priority) = order.priority {
         if priority.len() != known.len() || known.iter().any(|name| !priority.contains(name)) {
             return Err(Fault::BadRequest(
-                "choose each available source exactly once",
+                "choose each available source exactly once".into(),
             ));
         }
         web.state
@@ -349,8 +425,8 @@ fn switch_sources(web: &Web, body: &[u8]) -> Result<Response<Body>, Fault> {
             "poster sources cannot change during a dry run",
         ));
     }
-    let switch: Switch =
-        serde_json::from_slice(body).map_err(|_| Fault::BadRequest("invalid poster source"))?;
+    let switch: Switch = serde_json::from_slice(body)
+        .map_err(|_| Fault::BadRequest("invalid poster source".into()))?;
     let lock = hold(&web.state)?;
     lock.claim("posters.sources");
     let (started, clock) = (Timestamp::now(), Instant::now());

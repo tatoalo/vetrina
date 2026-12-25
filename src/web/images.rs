@@ -26,7 +26,7 @@ pub(super) async fn poster(web: &Web, id: ItemId, query: &str) -> Result<Respons
             .parse()
             .ok()
             .filter(|width| WIDTHS.contains(width))
-            .ok_or(Fault::BadRequest("w must be 160, 320 or 640"))?,
+            .ok_or(Fault::BadRequest("w must be 160, 320 or 640".into()))?,
     };
     let snap = web.snapshot().await?;
     let live = web.live(&snap).await;

@@ -8,6 +8,7 @@ use crate::schedule::Schedule;
 pub struct Config {
     pub enabled: bool,
     pub schedule: Schedule,
+    pub added_schedule: Schedule,
     #[serde(deserialize_with = "within::<_, 1, 3650>")]
     pub cooldown_days: u32,
     #[serde(deserialize_with = "within::<_, 1, 1000>")]
@@ -50,6 +51,7 @@ impl Default for Config {
         Self {
             enabled: false,
             schedule: Schedule::parse("30 4 * * *").expect("default posters schedule"),
+            added_schedule: Schedule::parse("*/10 * * * *").expect("default added schedule"),
             cooldown_days: 7,
             max_per_run: 25,
             pool_size: 8,

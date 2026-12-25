@@ -31,7 +31,7 @@ try {
 const PROVIDERS = { TheMovieDb: ["TMDb", "s1"], Fanart: ["Fanart", "s2"], TheTVDB: ["TheTVDB", "s3"], MoviePosterDB: ["MoviePosterDB", "s4"], Generated: ["Generated", "s5"], AlternativeMoviePosters: ["AMP", "s6"] };
 const STATES = { changed: "New poster", never_changed: "Original", held: "Held", kept: "Kept by hand", failed: "Failed", no_poster: "No poster" };
 const READY = { ready: "pool ready", refresh: "pool is refreshed first", lookup: "posters are looked up first", single: "only one poster" };
-const ACTIONS = { enable: "Enabled", disable: "Disabled", priority: "Updated priority", generate: "Generated poster", withdraw: "Withdrew from rotation", pool: "Pool refreshed", rotate: "New poster", keep: "Kept", restore: "Restored", classify: "Classified", write: "Wrote", create: "Created", add: "Added to", remove: "Removed from", delete: "Deleted" };
+const ACTIONS = { enable: "Enabled", disable: "Disabled", priority: "Updated priority", generate: "Generated poster", withdraw: "Withdrew from rotation", next: "Next poster updated", pool: "Pool refreshed", rotate: "New poster", keep: "Kept", restore: "Restored", classify: "Classified", write: "Wrote", create: "Created", add: "Added to", remove: "Removed from", delete: "Deleted" };
 const STATUS = { 0: "vetrina did not answer.", 400: "The request was refused.", 401: "You are signed out.", 404: "Not found.", 500: "vetrina could not read its state.", 502: "A service vetrina depends on failed.", 503: "vetrina is unavailable right now." };
 const TRIGGERS = { manual: ["by hand", "started by hand"], dashboard: ["from the dashboard", "started from the dashboard"] };
 const REFUSED = {
@@ -1127,8 +1127,13 @@ function poolTile(posters, i, name, id) {
   const p = posters[i];
   const flags = [];
   if (p.on_display) flags.push(chip("On display", "ok", "check"));
-  if (p.next_try) flags.push(chip("Next", "acc", "arrow"));
+  if (p.pinned) flags.push(chip("Chosen next", "acc", "arrow"));
+  else if (p.next_try) flags.push(chip("Next", "acc", "arrow"));
   if (p.jellyfin_pick) flags.push(chip("Jellyfin's pick", "", "star"));
+  const acts = [];
+  if (p.pick && !p.pinned) acts.push(button("Set next", (e) => nextSheet(e.currentTarget, id, name, p.key, false), "mini"));
+  if (p.pick) acts.push(button("Apply now", (e) => nextSheet(e.currentTarget, id, name, p.key, true), "mini"));
+  if (p.clear) acts.push(button("Clear", (e) => nextSheet(e.currentTarget, id, name, null, false), "mini"));
   return h("li", { class: "pc" + (p.on_display ? " current" : "") },
     h("div", { class: "pp" },
       h("span", { class: "idx" }, String(i + 1)),
@@ -1137,7 +1142,8 @@ function poolTile(posters, i, name, id) {
     h("p", { class: "sub" }, describe(p)),
     size(p) ? h("p", { class: "sub dim" }, size(p)) : null,
     p.generated && h("p", { class: "sub" }, p.generated.model, " · ", stamp(p.generated.created)),
-    p.generated?.withdraw && button("Withdraw", (e) => withdrawSheet(e.currentTarget, id, name, p.generated.withdraw), "reset"));
+    p.generated?.withdraw && button("Withdraw", (e) => withdrawSheet(e.currentTarget, id, name, p.generated.withdraw), "reset"),
+    acts.length ? h("p", { class: "pacts" }, acts) : null);
 }
 
 function lookAlikes(t, pool, name) {
@@ -2187,6 +2193,31 @@ function generationSection(v) {
         ? ["a chat request to ", config.host, " and an image request to ", config.image_host]
         : ["a chat request and an image request to ", config.host], ", which may incur charges."), error), toggle);
   });
+}
+
+function nextSheet(opener, id, name, key, apply) {
+  sheet.opener = opener;
+  sheet.act = "next";
+  const clear = key === null;
+  const title = clear ? "Clear the chosen next poster?" : apply ? "Apply this poster now?" : "Choose the next poster?";
+  const text = clear
+    ? "Vetrina will go back to choosing the next poster for " + name + " automatically."
+    : apply
+      ? "Vetrina will set this poster for " + name + " now and keep the current one saved as the original."
+      : "Vetrina will use this poster the next time " + name + " rotates, or apply it now.";
+  showSheet("next", [
+    h("h2", { id: "sheet-t" }, title),
+    h("p", { id: "sheet-d" }, text),
+    sheetAsk(clear ? "Clear" : apply ? "Apply now" : "Set next", async () => {
+      try {
+        const result = await post("api/titles/" + id + "/next", { key, apply });
+        if (sheet.mode === "next") closeSheet();
+        poolNotes.delete(id);
+        await render(false);
+        say(result.applied ? "Poster applied." : clear ? "Next poster cleared." : "Next poster chosen.");
+      } catch (e) { return e.message || refusal(e); }
+    }),
+  ]);
 }
 
 function withdrawSheet(opener, id, name, key) {

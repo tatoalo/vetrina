@@ -42,7 +42,7 @@ pub(crate) fn plan(
     calendar: &Calendar,
     cooldown_days: u32,
 ) -> Plan {
-    let mut due: Vec<(Option<Timestamp>, u64, usize)> = Vec::new();
+    let mut due: Vec<(u8, Option<Timestamp>, u64, usize)> = Vec::new();
     let mut skipped = 0;
     for (index, title) in titles.iter().enumerate() {
         let Some(tag) = title.tag.as_deref().filter(|_| !title.held) else {
@@ -50,16 +50,20 @@ pub(crate) fn plan(
             continue;
         };
         let Some(entry) = rotation.items.get(&title.id) else {
-            due.push((None, spread(title.id), index));
+            due.push((1, None, spread(title.id), index));
             continue;
         };
         if entry.kept.is_some() || (entry.changed.is_some() && entry.tag.as_deref() != Some(tag)) {
             skipped += 1;
             continue;
         }
+        if entry.next.is_some() {
+            due.push((0, None, 0, index));
+            continue;
+        }
         let last = entry.last_try();
         if last.is_none_or(|last| calendar.days_since(last) >= i64::from(cooldown_days)) {
-            due.push((last, spread(title.id), index));
+            due.push((1, last, spread(title.id), index));
         }
     }
     due.sort_unstable();
@@ -98,6 +102,12 @@ pub(crate) fn choose<'a>(
     tag: Option<&str>,
 ) -> Option<&'a Poster> {
     let current = entry.and_then(|entry| entry.url.as_deref());
+    if let Some(chosen) = entry.and_then(|entry| entry.next.as_deref())
+        && Some(chosen) != current
+        && let Some(poster) = pool.posters.iter().find(|poster| poster.url == chosen)
+    {
+        return Some(poster);
+    }
     pool.choose(current, on_display(pool, entry, tag))
 }
 
@@ -179,6 +189,7 @@ impl Outlook<'_> {
                     entry.changed = Some(at);
                     entry.tag.clone_from(&title.tag);
                     entry.failed = None;
+                    entry.next = None;
                     if url.is_some() {
                         entry.url = url;
                     }
