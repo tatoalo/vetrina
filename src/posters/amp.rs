@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::Duration;
 
 use bytes::BytesMut;
 use reqwest::StatusCode;
@@ -18,7 +19,7 @@ const PAGE_LIMIT: usize = 2 << 20;
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
     #[error("cannot fetch the search page: {0}")]
-    Fetch(String),
+    Fetch(reqwest::Error),
     #[error("the search page answered {0}")]
     Status(StatusCode),
     #[error("the search page is larger than {} MiB", PAGE_LIMIT >> 20)]
@@ -113,8 +114,28 @@ impl Source {
                 query.append_pair("paged", &page.to_string());
             }
         }
-        let failed = |error: reqwest::Error| Error::Fetch(error.without_url().to_string());
-        let mut response = self.client.get(url).send().await.map_err(failed)?;
+        let result = self.fetch_page(&url, page).await;
+        let retry = match &result {
+            Err(Error::Fetch(error)) => error.is_timeout() || error.is_connect() || error.is_body(),
+            Err(Error::Status(status)) => matches!(status.as_u16(), 408 | 500 | 502..=504),
+            _ => false,
+        };
+        if retry {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            return self.fetch_page(&url, page).await;
+        }
+        result
+    }
+
+    async fn fetch_page(&self, url: &reqwest::Url, page: u32) -> Result<Page, Error> {
+        let failed = |error: reqwest::Error| Error::Fetch(error.without_url());
+        let mut response = self
+            .client
+            .get(url.clone())
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(failed)?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND && page > 1 {
             return Ok(Page::default());
@@ -636,6 +657,31 @@ mod tests {
             .expect("original title");
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].url, "https://art.invalid/boot.jpg");
+    }
+
+    #[tokio::test]
+    async fn retries_transient_search_failures_only_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let first = AtomicBool::new(true);
+        let server = MockServer::start(move |_| {
+            if first.swap(false, Ordering::Relaxed) {
+                Reply::status(503)
+            } else {
+                Reply::html("")
+            }
+        })
+        .await;
+        let source = Source::at(remote::client().expect("client"), server.url(), 2);
+        source.page("Alpha", 1).await.expect("retry succeeds");
+        assert_eq!(server.requests().len(), 2);
+
+        for (status, attempts) in [(504, 2), (403, 1)] {
+            let server = MockServer::start(move |_| Reply::status(status)).await;
+            let source = Source::at(remote::client().expect("client"), server.url(), 2);
+            assert!(source.page("Alpha", 1).await.is_err());
+            assert_eq!(server.requests().len(), attempts);
+        }
     }
 
     fn page_html(total_pages: u32, results: &[(&str, &str)]) -> String {
