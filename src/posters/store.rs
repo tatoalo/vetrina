@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{fs, io};
 
 use bytes::Bytes;
@@ -15,6 +15,7 @@ pub(crate) const ROTATION_FILE: &str = "posters/state.json";
 pub(crate) const POOLS_FILE: &str = "posters/pools.json";
 pub(crate) const ORIGINALS_DIR: &str = "posters/originals";
 pub(crate) const PRINTS_FILE: &str = "posters/prints.json";
+pub(crate) const BLACKLIST_FILE: &str = "posters/blacklist.json";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Rotation {
@@ -96,6 +97,18 @@ pub struct Pools {
     pub items: BTreeMap<ItemId, Pool>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blacklist {
+    #[serde(default)]
+    pub items: BTreeMap<ItemId, BTreeSet<String>>,
+}
+
+impl Blacklist {
+    pub fn blocked(&self, id: ItemId) -> Option<&BTreeSet<String>> {
+        self.items.get(&id).filter(|urls| !urls.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Store<'a> {
     state: &'a StateStore,
@@ -121,6 +134,10 @@ impl<'a> Store<'a> {
 
     pub fn save_pools(&self, pools: &Pools) -> Result<(), StateError> {
         self.save(POOLS_FILE, pools)
+    }
+
+    pub fn blacklist(&self) -> Result<Blacklist, StateError> {
+        self.state.load(BLACKLIST_FILE)
     }
 
     pub fn prints(&self) -> Result<Cache, StateError> {

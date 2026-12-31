@@ -90,14 +90,14 @@ The config is TOML; an unknown key is an error that names the key and line. `vet
 | `curator.headers` | empty | extra request headers; they may appear in logs, so keys belong in `VETRINA_LLM_API_KEY` |
 | `covers.enabled`, `covers.schedule` | `true`, `15 5 * * *` | collection covers and descriptions |
 | `web.enabled`, `web.listen` | `false`, `0.0.0.0:8080` | the dashboard |
-| `web.actions` | `false` | allow pool refresh, priority edits, next-poster choices, the AlternativeMoviePosters switch and configured poster creation |
+| `web.actions` | `false` | allow pool refresh, priority edits, next-poster choices, poster blacklisting, the AlternativeMoviePosters switch and configured poster creation |
 
 ## Dashboard
 
 With `web.enabled = true`, `vetrina run` serves the dashboard on `web.listen`. It can be added to the home screen as an app, with no offline mode because it shows live data.
 
 - **Window** shows recent changes, Up Next and the two-week forecast. Use **Show previous** to compare the latest posters. Open the status control for the scheduler heartbeat and job times.
-- **Wall** searches the library with `/`. Filter by state or sort by due date, then open a title to compare its current poster, next candidate and saved original. With actions on, choose **Set next** under any poster to override Up Next, **Apply now** to change it immediately, or **Clear** to return to automatic rotation.
+- **Wall** searches the library with `/`. Filter by state or sort by due date, then open a title to compare its current poster, next candidate and saved original. With actions on, choose **Set next** under any poster to override Up Next, **Apply now** to change it immediately, **Blacklist** to keep a poster out of rotation (restorable under the pool), or **Clear** to return to automatic rotation. When only one poster remains allowed in a title's pool, rotation leaves that title alone.
 - **Collections** shows active seasonal windows, their members and the current weekly shelves.
 - **Curator** appears when classification or shelves are enabled. It shows season scores before and after each review, including cleared matches. Weekly shelf history preserves the original lineup, blurb and model when available.
 - **Activity** filters runs by job and error status. Dry runs are labeled separately.

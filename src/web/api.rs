@@ -556,6 +556,7 @@ pub(super) async fn title(web: &Web, id: ItemId) -> Result<Value, Fault> {
                 shown["pinned"] = is_pinned.into();
                 shown["pick"] = (web.actions && !web.dry_run && rotates && !on_display).into();
                 shown["clear"] = (web.actions && !web.dry_run && is_pinned).into();
+                shown["blacklist"] = (web.actions && !web.dry_run).into();
                 shown
             })
             .collect();
@@ -570,11 +571,22 @@ pub(super) async fn title(web: &Web, id: ItemId) -> Result<Value, Fault> {
                 shown
             })
             .collect();
+        let blacklisted: Vec<Value> = snap
+            .blacklisted(id)
+            .iter()
+            .map(|poster| {
+                let mut shown = pooled(poster);
+                shown["on_display"] = (current == Some(poster.url.as_str())).into();
+                shown["restore"] = (web.actions && !web.dry_run).into();
+                shown
+            })
+            .collect();
         json!({
             "fetched": (pool.fetched != Timestamp::UNIX_EPOCH).then(|| view.at(pool.fetched)),
             "usable": usable,
             "posters": posters,
             "aside": aside,
+            "blacklisted": blacklisted,
         })
     });
 

@@ -101,6 +101,9 @@ pub(crate) fn choose<'a>(
     entry: Option<&Entry>,
     tag: Option<&str>,
 ) -> Option<&'a Poster> {
+    if pool.held_by_blacklist() {
+        return None;
+    }
     let current = entry.and_then(|entry| entry.url.as_deref());
     if let Some(chosen) = entry.and_then(|entry| entry.next.as_deref())
         && Some(chosen) != current

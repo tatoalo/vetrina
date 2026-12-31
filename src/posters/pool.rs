@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,8 @@ pub struct Pool {
     pub jellyfin_pick: Option<usize>,
     #[serde(default)]
     prefer_first: bool,
+    #[serde(skip)]
+    blocked_single: bool,
     pub posters: Vec<Poster>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aside: Vec<Aside>,
@@ -264,6 +266,7 @@ impl<'a> Sorting<'a> {
             fetched,
             jellyfin_pick,
             prefer_first: self.prefer_first,
+            blocked_single: false,
             posters: self.kept,
             aside: self.aside,
             shown,
@@ -280,6 +283,7 @@ impl Pool {
             fetched: Timestamp::UNIX_EPOCH,
             jellyfin_pick: None,
             prefer_first: false,
+            blocked_single: false,
             posters: Vec::new(),
             aside: Vec::new(),
             shown: None,
@@ -298,7 +302,47 @@ impl Pool {
         self.all().find(|poster| poster.url == url)
     }
 
+    pub fn without_blocked(&self, blocked: Option<&BTreeSet<String>>) -> Pool {
+        let Some(blocked) = blocked.filter(|blocked| !blocked.is_empty()) else {
+            return self.clone();
+        };
+        let removed = self
+            .posters
+            .iter()
+            .filter(|poster| blocked.contains(&poster.url))
+            .count();
+        let aside_blocked = self
+            .aside
+            .iter()
+            .any(|aside| blocked.contains(&aside.poster.url) || blocked.contains(&aside.alike));
+        if removed == 0 && !aside_blocked {
+            return self.clone();
+        }
+        let pick = self
+            .jellyfin_pick
+            .and_then(|at| self.posters.get(at))
+            .map(|poster| poster.url.clone());
+        let mut filtered = self.clone();
+        filtered
+            .posters
+            .retain(|poster| !blocked.contains(&poster.url));
+        filtered.aside.retain(|aside| {
+            !blocked.contains(&aside.poster.url) && !blocked.contains(&aside.alike)
+        });
+        filtered.jellyfin_pick =
+            pick.and_then(|url| filtered.posters.iter().position(|poster| poster.url == url));
+        filtered.blocked_single |= removed > 0 && filtered.posters.len() < 2;
+        filtered
+    }
+
+    pub fn held_by_blacklist(&self) -> bool {
+        self.blocked_single
+    }
+
     pub fn choose(&self, current: Option<&str>, shown: Option<&Print>) -> Option<&Poster> {
+        if self.blocked_single {
+            return None;
+        }
         let count = self.posters.len();
         // A single candidate is a known alternative when switching to a
         // generated poster or leaving one that was withdrawn.

@@ -36,6 +36,7 @@ const TRIES: usize = 3;
 const SAVE_EVERY: usize = 25;
 pub(crate) const POOLS_JOB: &str = "posters.pools";
 pub(crate) const NEXT_JOB: &str = "posters.next";
+pub(crate) const BLACKLIST_JOB: &str = "posters.blacklist";
 
 pub fn jobs(config: &Config) -> Vec<JobSpec> {
     vec![
@@ -133,6 +134,7 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
     let mut report = ctx.report();
     let store = Store::new(ctx.state(), !ctx.dry_run());
     let mut rotation = store.rotation()?;
+    let blacklist = store.blacklist()?;
     let mut generated = ctx.state().load::<generated::Artwork>(generated::FILE)?;
     let rules = rules(config);
     let fingerprint = rules.fingerprint();
@@ -266,7 +268,9 @@ async fn rotate(ctx: &Context) -> anyhow::Result<Report> {
         };
         // Merge only for selection. Refreshes always replace just the remote cache.
         let merged = generated::merge(&generated, title.id, pool);
-        let pool = merged.as_ref().unwrap_or(pool);
+        let raw = merged.as_ref().unwrap_or(pool);
+        let allowed = raw.without_blocked(blacklist.blocked(title.id));
+        let pool = &allowed;
         let entry = rotation.items.get(&title.id);
         let current = entry.and_then(|entry| entry.url.clone());
         let on_screen = on_display(pool, entry, title.tag.as_deref());
@@ -983,6 +987,7 @@ pub(crate) async fn choose_next(
     let config = effective(config, state)?;
     let store = Store::new(state, live);
     let mut rotation = store.rotation()?;
+    let blacklist = store.blacklist()?;
     let generated = state.load::<generated::Artwork>(generated::FILE)?;
     let item = client
         .library_item(id)
@@ -1045,7 +1050,9 @@ pub(crate) async fn choose_next(
         NextError::Invalid("this title has no poster pool yet; refresh it first".into())
     })?;
     let merged = generated::merge(&generated, id, pool);
-    let pool = merged.as_ref().unwrap_or(pool);
+    let raw = merged.as_ref().unwrap_or(pool);
+    let allowed = raw.without_blocked(blacklist.blocked(id));
+    let pool = &allowed;
     let poster = pool
         .posters
         .iter()
