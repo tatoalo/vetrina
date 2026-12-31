@@ -9,13 +9,17 @@ use serde_json::{Value, json};
 use tracing::info;
 
 use super::api::{sources, stamp};
+use super::data::key_text;
 use super::{Body, Fault, Web, item_id, json as respond};
 use crate::config::Config;
 use crate::http::Http;
 use crate::jellyfin::{self, Client, Mode, Settings};
 use crate::journal::{self, Run, Trigger};
 use crate::model::ItemId;
-use crate::posters::{self, NEXT_JOB, NextError, POOLS_JOB, Refreshed, Sources, amp};
+use crate::posters::store::{BLACKLIST_FILE, Blacklist};
+use crate::posters::{
+    self, BLACKLIST_JOB, NEXT_JOB, NextError, POOLS_JOB, Refreshed, Sources, amp,
+};
 use crate::report::{Change, Report, describe};
 use crate::state::{Lock, StateError, StateLock, StateStore};
 
@@ -71,6 +75,7 @@ where
         Refresh(ItemId),
         Withdraw(ItemId),
         Next(ItemId),
+        Blacklist(ItemId),
     }
     let target = match segments.as_slice() {
         ["api", "pools"] => Action::Pools,
@@ -80,6 +85,7 @@ where
         ["api", "titles", id, "pool"] => Action::Refresh(item_id(id)?),
         ["api", "titles", id, "withdraw"] => Action::Withdraw(item_id(id)?),
         ["api", "titles", id, "next"] => Action::Next(item_id(id)?),
+        ["api", "titles", id, "blacklist"] => Action::Blacklist(item_id(id)?),
         _ => return Err(Fault::Method),
     };
     guard(request.headers())?;
@@ -95,6 +101,7 @@ where
         Action::Refresh(id) => refresh_title(web, id).await,
         Action::Withdraw(id) => super::studio::withdraw(web, id, &body.to_bytes()).await,
         Action::Next(id) => choose_next(web, id, &body.to_bytes()).await,
+        Action::Blacklist(id) => set_blacklist(web, id, &body.to_bytes()).await,
     }
 }
 
@@ -252,6 +259,86 @@ async fn choose_next(web: &Web, id: ItemId, body: &[u8]) -> Result<Response<Body
     };
     record(&web.state, &web.http, &mut report, started, clock);
     answer
+}
+
+async fn set_blacklist(web: &Web, id: ItemId, body: &[u8]) -> Result<Response<Body>, Fault> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BlacklistChange {
+        key: String,
+        blacklisted: bool,
+    }
+    if web.dry_run {
+        return Err(Fault::Forbidden(
+            "posters cannot be blacklisted during a dry run",
+        ));
+    }
+    let change: BlacklistChange = serde_json::from_slice(body)
+        .map_err(|_| Fault::BadRequest("invalid blacklist change".into()))?;
+    let lock = hold(&web.state)?;
+    lock.claim(BLACKLIST_JOB);
+    let (started, clock) = (Timestamp::now(), Instant::now());
+    let snap = web.snapshot().await?;
+    let live = web.live(&snap).await;
+    let label = live
+        .catalogue()
+        .and_then(|catalogue| catalogue.get(id))
+        .map(|(title, _)| title.label.clone())
+        .unwrap_or_else(|| id.to_string());
+    let mut blacklist = web
+        .state
+        .load::<Blacklist>(BLACKLIST_FILE)
+        .map_err(|error| Fault::State(format!("cannot read the poster blacklist: {error}")))?;
+    let (url, detail) = if change.blacklisted {
+        let pool = snap.pools().get(&id).ok_or_else(|| {
+            Fault::BadRequest("this title has no poster pool yet; refresh it first".into())
+        })?;
+        let poster = pool
+            .all()
+            .find(|poster| key_text(&poster.url).eq_ignore_ascii_case(&change.key))
+            .ok_or_else(|| {
+                Fault::BadRequest("that poster is no longer in the pool; refresh this title".into())
+            })?;
+        (poster.url.clone(), poster.describe())
+    } else {
+        let poster = snap
+            .blacklisted(id)
+            .iter()
+            .find(|poster| key_text(&poster.url).eq_ignore_ascii_case(&change.key))
+            .ok_or_else(|| {
+                Fault::BadRequest("that poster is not blacklisted; reload this title".into())
+            })?;
+        (poster.url.clone(), poster.describe())
+    };
+    if change.blacklisted {
+        blacklist.items.entry(id).or_default().insert(url);
+    } else if let Some(urls) = blacklist.items.get_mut(&id) {
+        urls.remove(&url);
+        if urls.is_empty() {
+            blacklist.items.remove(&id);
+        }
+    }
+    web.state
+        .save(BLACKLIST_FILE, &blacklist)
+        .map_err(|error| Fault::State(format!("cannot save the poster blacklist: {error}")))?;
+    let mut report = Report::new(BLACKLIST_JOB, false);
+    report.change(
+        Change::new(
+            if change.blacklisted {
+                "blacklist"
+            } else {
+                "unblacklist"
+            },
+            label,
+        )
+        .item(id)
+        .detail(detail),
+    );
+    record(&web.state, &web.http, &mut report, started, clock);
+    Ok(respond(json!({
+        "key": change.key,
+        "blacklisted": change.blacklisted,
+    })))
 }
 
 async fn refresh_title(web: &Web, id: ItemId) -> Result<Response<Body>, Fault> {

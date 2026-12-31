@@ -14,17 +14,20 @@ use crate::journal::{JOURNAL_FILE, Journal};
 use crate::model::{CollectionId, ImageType, ItemId, ItemKind, SeasonKey};
 use crate::posters::Title;
 use crate::posters::generated::{self, Artwork};
-use crate::posters::pool::Pool;
-use crate::posters::store::{ORIGINALS_DIR, POOLS_FILE, Pools, ROTATION_FILE, Rotation, fnv};
+use crate::posters::pool::{Pool, Poster};
+use crate::posters::store::{
+    BLACKLIST_FILE, Blacklist, ORIGINALS_DIR, POOLS_FILE, Pools, ROTATION_FILE, Rotation, fnv,
+};
 use crate::report::describe;
 use crate::seasons::{COLLECTIONS_FILE, Recorded};
 use crate::state::StateStore;
 use crate::verdicts::{VERDICTS_FILE, Verdicts};
 
-const WATCHED: [&str; 11] = [
+const WATCHED: [&str; 12] = [
     generated::OPT_IN,
     crate::posters::PRIORITY_FILE,
     crate::posters::SOURCES_FILE,
+    BLACKLIST_FILE,
     generated::FILE,
     ROTATION_FILE,
     POOLS_FILE,
@@ -73,6 +76,7 @@ pub(super) struct Snapshot {
     collections: Result<BTreeMap<SeasonKey, Recorded>, String>,
     shelves: Result<shelves::State, String>,
     originals: Result<BTreeMap<ItemId, u64>, String>,
+    blacklisted: BTreeMap<ItemId, Vec<Poster>>,
     remote: HashMap<u64, Remote>,
 }
 
@@ -104,6 +108,10 @@ impl Snapshot {
         let journal = state
             .load::<Journal>(JOURNAL_FILE)
             .map_err(|error| describe(&error));
+        let blacklist = state.load::<Blacklist>(BLACKLIST_FILE);
+        if let Err(error) = &blacklist {
+            debug!(error = %describe(error), "the poster blacklist is unreadable; ignoring it");
+        }
         let mut remote = HashMap::new();
         for poster in pools
             .iter()
@@ -117,6 +125,23 @@ impl Snapshot {
                     thumbnail: poster.thumbnail.clone(),
                 },
             );
+        }
+        let mut blacklisted = BTreeMap::new();
+        if let (Ok(pools), Ok(blacklist)) = (&mut pools, &blacklist) {
+            for (&id, pool) in &mut pools.items {
+                let Some(blocked) = blacklist.blocked(id) else {
+                    continue;
+                };
+                let removed: Vec<Poster> = pool
+                    .all()
+                    .filter(|poster| blocked.contains(&poster.url))
+                    .cloned()
+                    .collect();
+                if !removed.is_empty() {
+                    blacklisted.insert(id, removed);
+                }
+                *pool = pool.without_blocked(Some(blocked));
+            }
         }
         let swapped = journal
             .iter()
@@ -160,6 +185,7 @@ impl Snapshot {
                 .load(shelves::STATE_FILE)
                 .map_err(|error| describe(&error)),
             originals: originals(state),
+            blacklisted,
             remote,
         }
     }
@@ -241,6 +267,13 @@ impl Snapshot {
 
     pub(super) fn remote(&self, key: u64) -> Option<&Remote> {
         self.remote.get(&key)
+    }
+
+    pub(super) fn blacklisted(&self, id: ItemId) -> &[Poster] {
+        self.blacklisted
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     pub(super) fn owned_collections(&self) -> Vec<CollectionId> {

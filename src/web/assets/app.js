@@ -31,7 +31,7 @@ try {
 const PROVIDERS = { TheMovieDb: ["TMDb", "s1"], Fanart: ["Fanart", "s2"], TheTVDB: ["TheTVDB", "s3"], MoviePosterDB: ["MoviePosterDB", "s4"], Generated: ["Generated", "s5"], AlternativeMoviePosters: ["AMP", "s6"] };
 const STATES = { changed: "New poster", never_changed: "Original", held: "Held", kept: "Kept by hand", failed: "Failed", no_poster: "No poster" };
 const READY = { ready: "pool ready", refresh: "pool is refreshed first", lookup: "posters are looked up first", single: "only one poster" };
-const ACTIONS = { enable: "Enabled", disable: "Disabled", priority: "Updated priority", generate: "Generated poster", withdraw: "Withdrew from rotation", next: "Next poster updated", pool: "Pool refreshed", rotate: "New poster", keep: "Kept", restore: "Restored", classify: "Classified", write: "Wrote", create: "Created", add: "Added to", remove: "Removed from", delete: "Deleted" };
+const ACTIONS = { enable: "Enabled", disable: "Disabled", priority: "Updated priority", generate: "Generated poster", withdraw: "Withdrew from rotation", next: "Next poster updated", blacklist: "Blacklisted poster", unblacklist: "Restored poster", pool: "Pool refreshed", rotate: "New poster", keep: "Kept", restore: "Restored", classify: "Classified", write: "Wrote", create: "Created", add: "Added to", remove: "Removed from", delete: "Deleted" };
 const STATUS = { 0: "vetrina did not answer.", 400: "The request was refused.", 401: "You are signed out.", 404: "Not found.", 500: "vetrina could not read its state.", 502: "A service vetrina depends on failed.", 503: "vetrina is unavailable right now." };
 const TRIGGERS = { manual: ["by hand", "started by hand"], dashboard: ["from the dashboard", "started from the dashboard"] };
 const REFUSED = {
@@ -1134,6 +1134,7 @@ function poolTile(posters, i, name, id) {
   if (p.pick && !p.pinned) acts.push(button("Set next", (e) => nextSheet(e.currentTarget, id, name, p.key, false), "mini"));
   if (p.pick) acts.push(button("Apply now", (e) => nextSheet(e.currentTarget, id, name, p.key, true), "mini"));
   if (p.clear) acts.push(button("Clear", (e) => nextSheet(e.currentTarget, id, name, null, false), "mini"));
+  if (p.blacklist) acts.push(button("Blacklist", (e) => blacklistSheet(e.currentTarget, id, name, p.key, true), "mini"));
   return h("li", { class: "pc" + (p.on_display ? " current" : "") },
     h("div", { class: "pp" },
       h("span", { class: "idx" }, String(i + 1)),
@@ -1168,6 +1169,24 @@ function lookAlikes(t, pool, name) {
     h("div", null,
       note("Vetrina prefers copies at least 1,000 px wide, then your language order, resolution and provider priority. Open a poster to compare versions."),
       h("ol", { class: "lgroups" }, groups)), false);
+  el.classList.add("lookalikes");
+  return el;
+}
+
+function blacklistedSection(t, pool, name) {
+  if (!pool.blacklisted?.length) return null;
+  const list = pool.blacklisted;
+  const card = (p, i) => h("li", { class: "pc" + (p.on_display ? " current" : "") },
+    h("div", { class: "pp" },
+      zoom(list, i, name),
+      p.on_display ? h("p", { class: "flags" }, chip("On display", "ok", "check")) : null),
+    h("p", { class: "sub" }, describe(p)),
+    size(p) ? h("p", { class: "sub dim" }, size(p)) : null,
+    p.restore ? h("p", { class: "pacts" }, button("Restore", (e) => blacklistSheet(e.currentTarget, t.id, name, p.key, false), "mini")) : null);
+  const el = details("blacklist-" + t.id, [icon("chevron"), plural(list.length, "blacklisted poster", "blacklisted posters")],
+    h("div", null,
+      note("Vetrina never chooses these posters for this title. The poster on display stays in place, and when only one poster remains in the pool this title is left alone."),
+      h("ol", { class: "prints pool" }, list.map(card))), false);
   el.classList.add("lookalikes");
   return el;
 }
@@ -1258,6 +1277,7 @@ function titleView(d, r) {
     }
     if (["held", "kept", "no_poster"].includes(t.state)) kids.push(note("vetrina does not rotate this title (" + (STATES[t.state] || t.state).toLowerCase() + ")."));
     kids.push(h("ol", { class: "prints pool" }, pool.posters.map((_, i) => poolTile(pool.posters, i, name, t.id))));
+    kids.push(blacklistedSection(t, pool, name));
     kids.push(lookAlikes(t, pool, name));
     return h("div", null, kids);
   }, canAct() ? () => {
@@ -1387,7 +1407,7 @@ function changeSubject(c) {
   let href;
   if (c.season) href = "#/season/" + encodeURIComponent(c.season);
   else if (c.shelf) href = "#/shelf/" + c.shelf;
-  else if (c.item && ["keep", "restore", "classify", "generate", "withdraw"].includes(c.action)) href = "#/title/" + c.item;
+  else if (c.item && ["keep", "restore", "classify", "generate", "withdraw", "blacklist", "unblacklist"].includes(c.action)) href = "#/title/" + c.item;
   return href ? h("a", { href }, c.subject) : h("span", null, c.subject);
 }
 
@@ -2215,6 +2235,26 @@ function nextSheet(opener, id, name, key, apply) {
         poolNotes.delete(id);
         await render(false);
         say(result.applied ? "Poster applied." : clear ? "Next poster cleared." : "Next poster chosen.");
+      } catch (e) { return e.message || refusal(e); }
+    }),
+  ]);
+}
+
+function blacklistSheet(opener, id, name, key, blacklisted) {
+  sheet.opener = opener;
+  sheet.act = blacklisted ? "blacklist" : "unblacklist";
+  showSheet(sheet.act, [
+    h("h2", { id: "sheet-t" }, blacklisted ? "Blacklist this poster?" : "Restore this poster?"),
+    h("p", { id: "sheet-d" }, blacklisted
+      ? "Vetrina will never choose this poster for " + name + " again. The poster on display stays in place. If only one poster remains in the pool, vetrina leaves this title alone."
+      : "Vetrina can choose this poster for " + name + " again."),
+    sheetAsk(blacklisted ? "Blacklist" : "Restore", async () => {
+      try {
+        await post("api/titles/" + id + "/blacklist", { key, blacklisted });
+        if (sheet.mode === "blacklist" || sheet.mode === "unblacklist") closeSheet();
+        poolNotes.delete(id);
+        await render(false);
+        say(blacklisted ? "Poster blacklisted." : "Poster restored.");
       } catch (e) { return e.message || refusal(e); }
     }),
   ]);

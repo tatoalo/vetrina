@@ -499,6 +499,57 @@ async fn next_poster_can_be_chosen_cleared_and_applied_now() {
 }
 
 #[tokio::test]
+async fn blacklist_action_filters_the_title_pool_and_can_be_restored() {
+    use crate::testkit::{MOVIE_A, fake_jellyfin};
+    let dir = TempDir::new();
+    let jellyfin = MockServer::start(fake_jellyfin()).await;
+    let uri = "https://art.invalid/blacklisted";
+    let state = StateStore::open(dir.path()).expect("state");
+    state
+        .save(
+            "posters/pools.json",
+            &json!({"rules":"old","items":{(MOVIE_A):{
+                "fetched":"2026-12-18T03:30:00Z",
+                "posters":[
+                    {"url":"https://art.invalid/allowed","lang":"en","provider":"TheMovieDb","width":900,"height":1350},
+                    {"url":uri,"lang":"en","provider":"Fanart","width":1000,"height":1500}
+                ]
+            }}}),
+        )
+        .expect("pool");
+    let web = web_at(&dir, jellyfin.url(), Secrets::default(), ACTIONS);
+    let title = format!("/api/titles/{MOVIE_A}");
+    let key = format!("{:016x}", fnv(uri.as_bytes()));
+    let path = format!("{title}/blacklist");
+
+    let response = submit(&web, &path, json!({"key": key, "blacklisted": true})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let detail = body(send(&web, Method::GET, &title).await).await;
+    assert_eq!(
+        detail["pool"]["posters"].as_array().expect("posters").len(),
+        1
+    );
+    assert_eq!(detail["pool"]["posters"][0]["provider"], "TheMovieDb");
+    assert_eq!(detail["pool"]["blacklisted"][0]["key"], key);
+    assert_eq!(detail["pool"]["blacklisted"][0]["restore"], true);
+    assert!(!detail.to_string().contains("art.invalid"));
+
+    let response = submit(&web, &path, json!({"key": key, "blacklisted": false})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let detail = body(send(&web, Method::GET, &title).await).await;
+    assert_eq!(
+        detail["pool"]["posters"].as_array().expect("posters").len(),
+        2
+    );
+    assert!(
+        detail["pool"]["blacklisted"]
+            .as_array()
+            .expect("blacklisted")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn priority_requires_the_current_known_providers_and_survives_restart() {
     let dir = TempDir::new();
     pool_for_alpha(&dir);

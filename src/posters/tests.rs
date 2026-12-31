@@ -1565,3 +1565,94 @@ async fn rotation_uses_a_chosen_next_poster_and_clears_it() {
         .collect();
     assert_eq!(downloads, [target]);
 }
+
+#[test]
+fn blacklisted_posters_are_removed_and_a_single_allowed_poster_is_left_alone() {
+    let languages = ["en".to_owned()];
+    let rules = Rules {
+        languages: &languages,
+        priority: &[],
+        min_width: 600,
+        size: 3,
+        amp: false,
+    };
+    let pool = build(
+        ["a", "b", "c"]
+            .into_iter()
+            .map(|url| candidate(url, Some("en"), (1000, 1500), (8.0, 10)))
+            .collect(),
+        rules,
+    );
+    let blocked = std::collections::BTreeSet::from(["b".to_owned()]);
+    let allowed = pool.without_blocked(Some(&blocked));
+    assert_eq!(allowed.posters.len(), 2);
+    assert!(!allowed.held_by_blacklist());
+    assert!(allowed.choose(None, None).is_some());
+
+    let mut generated = build(
+        vec![candidate("remote", Some("en"), (1000, 1500), (8.0, 10))],
+        rules,
+    );
+    let mut local = generated.posters[0].clone();
+    local.url = "vetrina:local".into();
+    generated.posters.push(local);
+    assert_eq!(
+        generated.choose(None, None).map(|p| p.url.as_str()),
+        Some("vetrina:local")
+    );
+    let blocked = std::collections::BTreeSet::from(["remote".to_owned()]);
+    let only = generated.without_blocked(Some(&blocked));
+    assert_eq!(only.posters.len(), 1);
+    assert_eq!(only.posters[0].url, "vetrina:local");
+    assert!(only.held_by_blacklist());
+    assert!(only.choose(None, None).is_none());
+}
+
+#[tokio::test]
+async fn rotation_leaves_a_title_alone_when_blacklisting_leaves_one_poster() {
+    let dir = TempDir::new();
+    let server = MockServer::start(fake_jellyfin()).await;
+    let ctx = context(
+        &server,
+        &dir,
+        client(&server, &dir, Mode::Live).await,
+        false,
+    );
+    let id = ItemId::parse(MOVIE_A).expect("id");
+    let store = Store::new(ctx.state(), true);
+    let rules = super::rules(&ctx.config().posters);
+    let mut pool = build(
+        ["https://art.invalid/a.jpg", "https://art.invalid/b.jpg"]
+            .into_iter()
+            .map(|url| candidate(url, Some("en"), (1000, 1500), (8.0, 10)))
+            .collect(),
+        rules,
+    );
+    pool.fetched = ctx.now().timestamp();
+    let blocked = pool.posters[1].url.clone();
+    store
+        .save_pools(&Pools {
+            rules: rules.fingerprint(),
+            items: std::collections::BTreeMap::from([(id, pool)]),
+        })
+        .expect("seed pools");
+    ctx.state()
+        .save(
+            super::store::BLACKLIST_FILE,
+            &super::store::Blacklist {
+                items: std::collections::BTreeMap::from([(
+                    id,
+                    std::collections::BTreeSet::from([blocked]),
+                )]),
+            },
+        )
+        .expect("seed blacklist");
+    let report = rotate(&ctx).await.expect("rotate");
+    assert!(report.changes.is_empty(), "{report}");
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|request| request.method == "GET")
+    );
+}
